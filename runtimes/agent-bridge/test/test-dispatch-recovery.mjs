@@ -300,13 +300,13 @@ test("bridge_plan_dispatch -> createTask(planId) enforcement, Luna effort cachin
   );
 });
 
-test("Gemini PI-first fallback to pinned Antigravity, native model alias match, and Colab routing", async (t) => {
+test("Gemini routes exclusively to pinned Antigravity (PI Gemini disabled), native model alias match, and Colab routing", async (t) => {
   const { project, bridgeDb, call } = makeHarness(t);
   const mockCatalog = async () => ["minimal", "low", "medium", "high"];
   const mockJudge = async () => ({ effort: "high", reason: "Panoramic design requires high thinking." });
 
-  // Idle PI carbon -> pi_pinned selected first
-  const piPlan = await call("bridge_plan_dispatch", {
+  // Even when collaborators.json originally listed pi_pinned / pinnedSessions.pi, Gemini routes directly to Antigravity
+  const agyPlan = await call("bridge_plan_dispatch", {
     objective: "Panoramic architecture synthesis",
     workload: "panoramic_design",
     taskKey: "pan-1",
@@ -314,36 +314,27 @@ test("Gemini PI-first fallback to pinned Antigravity, native model alias match, 
     _testCatalogProvider: mockCatalog,
     _testJudgeRunner: mockJudge,
   });
-  assert.equal(piPlan.selectedChannel, "pi_pinned");
-  assert.equal(piPlan.provider, "google-vertex");
-  assert.equal(piPlan.targetSessionId, "00000000-0000-7000-8000-000000000002");
+  assert.equal(agyPlan.selectedChannel, "antigravity");
+  assert.equal(agyPlan.provider, "antigravity");
+  assert.equal(agyPlan.targetSessionId, "00000000-0000-4000-8000-000000000004");
 
-  // Occupy pinned PI carbon session
-  const busyTask = await call("bridge_create_task", {
-    planId: piPlan.planId,
-    prompt: "Run first panoramic design pass",
-    cwd: project,
-    readRoots: ["."],
-  });
-  assert.ok(busyTask.ok);
-
-  // Next panoramic design sees PI busy -> falls back to pinned Antigravity
-  const agyFallbackPlan = await call("bridge_plan_dispatch", {
-    objective: "Second concurrent panoramic review",
-    workload: "panoramic_design",
-    taskKey: "pan-2",
-    cwd: project,
-    _testCatalogProvider: mockCatalog,
-    _testJudgeRunner: mockJudge,
-  });
-  assert.equal(agyFallbackPlan.selectedChannel, "antigravity");
-  assert.equal(agyFallbackPlan.piBusyFallbackApplied, true);
-  assert.equal(agyFallbackPlan.targetSessionId, "00000000-0000-4000-8000-000000000004");
+  // Explicit pi_pinned or PI Gemini request is hard-rejected
+  await assert.rejects(
+    call("bridge_plan_dispatch", {
+      objective: "Forbidden PI Gemini attempt",
+      workload: "panoramic_design",
+      explicitChannel: "pi_pinned",
+      cwd: project,
+      _testCatalogProvider: mockCatalog,
+      _testJudgeRunner: mockJudge,
+    }),
+    (err) => err.code === REASONS.MODEL_CHANNEL_MISMATCH
+  );
 
   // Antigravity native model alias 'gemini-pro-orchestrator' satisfies 'gemini-4-carbon'
   const agyTask = await call("bridge_create_task", {
-    planId: agyFallbackPlan.planId,
-    prompt: "Execute via fallback Antigravity",
+    planId: agyPlan.planId,
+    prompt: "Execute via pinned Antigravity",
     cwd: project,
     readRoots: ["."],
   });
@@ -470,21 +461,31 @@ test("detached dual-mode pi_exec preserves pinned settings vs task_explicit over
     compaction: { enabled: false },
   });
 
-  // Pinned Gemini worker preserves user retry/compaction configuration
-  const pinnedRes = await call("pi_exec", {
-    prompt: "Continue pinned carbon synthesis",
-    sessionMode: "pinned",
-    provider: "google-vertex",
-    model: "gemini-4-carbon",
-    effort: "high",
-    cwd: project,
-    readRoots: ["controls.md"],
-    _testRunnerModule: mockRunner,
-  });
-  assert.equal(pinnedRes.ok, true);
-  assert.equal(pinnedRes.receipt.preserveExistingConfiguration, true);
-  assert.equal(pinnedRes.receipt.preserveProjectRetryAndCompactionSettings, true);
-  assert.equal(pinnedRes.receipt.appliedOverrides, null);
+  // Pinned / Gemini PI worker is hard-rejected across all modes and providers
+  await assert.rejects(
+    call("pi_exec", {
+      prompt: "Forbidden pinned carbon synthesis",
+      sessionMode: "pinned",
+      provider: "google-vertex",
+      model: "gemini-4-carbon",
+      effort: "high",
+      cwd: project,
+      readRoots: ["controls.md"],
+      _testRunnerModule: mockRunner,
+    }),
+    (err) => err.code === REASONS.MODEL_CHANNEL_MISMATCH && /disabled on this machine/i.test(err.message)
+  );
+  await assert.rejects(
+    call("pi_exec", {
+      prompt: "Forbidden magpie gemini attempt",
+      sessionMode: "task_explicit",
+      provider: "magpie",
+      model: "auto/gemini-4-carbon",
+      cwd: project,
+      _testRunnerModule: mockRunner,
+    }),
+    (err) => err.code === REASONS.MODEL_CHANNEL_MISMATCH
+  );
 
   // Dyschop is always rejected
   await assert.rejects(
@@ -601,7 +602,7 @@ test("resolveSafeLocalPath accepts in-project absolute roots/paths and rejects e
   );
 });
 
-test("explicitPiRoutes (Hydrogen fixedEffort=xhigh) flow through dispatch -> intake -> preparePiExecutionSpec", async (t) => {
+test("explicitPiRoutes allow open-weight magpie models while stripping/blocking Gemini routes", async (t) => {
   const { project, bridgeDb, call } = makeHarness(t);
 
   await call("bridge_sync_collaborators", {
@@ -611,25 +612,42 @@ test("explicitPiRoutes (Hydrogen fixedEffort=xhigh) flow through dispatch -> int
       explicitPiRoutes: [
         {
           provider: "google-vertex",
-          model: "gemini-4-hydrogen",
-          fixedEffort: "xhigh",
+          model: "gemini-4-neon",
+          fixedEffort: "high",
+        },
+        {
+          provider: "magpie",
+          model: "workbuddy/kimi-k3.1-pro",
+          fixedEffort: "high",
         },
       ],
     },
   });
 
+  // Gemini explicitPiRoutes are stripped and rejected
+  await assert.rejects(
+    call("bridge_plan_dispatch", {
+      objective: "Forbidden Gemini PI route",
+      workload: "coupled_core_impl",
+      explicitModel: "google-vertex/gemini-4-neon",
+      cwd: project,
+    }),
+    (err) => err.code === REASONS.MODEL_CHANNEL_MISMATCH
+  );
+
+  // Authorized open-weight magpie explicitPiRoutes continue to flow cleanly
   const plan = await call("bridge_plan_dispatch", {
     objective: "Implement sample analysis package",
     workload: "coupled_core_impl",
-    explicitModel: "google-vertex/gemini-4-hydrogen",
-    taskKey: "hydrogen-fixture-impl",
+    explicitModel: "magpie/workbuddy/kimi-k3.1-pro",
+    taskKey: "kimi-fixture-impl",
     cwd: project,
   });
   assert.equal(plan.selectedChannel, "pi_task_explicit");
-  assert.equal(plan.provider, "google-vertex");
-  assert.equal(plan.selectedModel, "gemini-4-hydrogen");
+  assert.equal(plan.provider, "magpie");
+  assert.equal(plan.selectedModel, "workbuddy/kimi-k3.1-pro");
   assert.equal(plan.sessionMode, "task_explicit");
-  assert.equal(plan.selectedEffort, "xhigh");
+  assert.equal(plan.selectedEffort, "high");
   assert.equal(plan.effortSource, "fixed_model");
 
   const created = await call("bridge_create_task", {
@@ -639,10 +657,10 @@ test("explicitPiRoutes (Hydrogen fixedEffort=xhigh) flow through dispatch -> int
     readRoots: [project],
     writeRoots: ["."],
   });
-  assert.equal(created.task.required_model, "gemini-4-hydrogen");
+  assert.equal(created.task.required_model, "workbuddy/kimi-k3.1-pro");
   assert.equal(created.task.metadata.sessionMode, "task_explicit");
-  assert.equal(created.task.metadata.provider, "google-vertex");
-  assert.equal(created.task.metadata.effort, "xhigh");
+  assert.equal(created.task.metadata.provider, "magpie");
+  assert.equal(created.task.metadata.effort, "high");
 
   const { spec } = preparePiExecutionSpec({
     bridgeDb,
@@ -651,9 +669,9 @@ test("explicitPiRoutes (Hydrogen fixedEffort=xhigh) flow through dispatch -> int
     prompt: created.task.prompt,
     contextFiles: [path.join(project, "controls.md")],
   });
-  assert.equal(spec.provider, "google-vertex");
-  assert.equal(spec.model, "gemini-4-hydrogen");
-  assert.equal(spec.effort, "xhigh");
+  assert.equal(spec.provider, "magpie");
+  assert.equal(spec.model, "workbuddy/kimi-k3.1-pro");
+  assert.equal(spec.effort, "high");
   assert.equal(spec.sessionMode, "task_explicit");
   assert.equal(spec.maxLengthContinuations, 2);
 });
@@ -667,11 +685,11 @@ test("pi_exec handles length auto-continuation, partial output_limit, and pre-tr
     continueRunner,
     `export async function runMockPiTask() {
       return {
-        actualProvider: "google-vertex",
-        actualModel: "gemini-4-hydrogen",
-        actualEffort: "xhigh",
+        actualProvider: "magpie",
+        actualModel: "workbuddy/kimi-k3.1-pro",
+        actualEffort: "high",
         turns: [
-          { stopReason: "length", response: "", usage: { output: 65536, reasoning: 65533 } },
+          { stopReason: "length", response: "", usage: { output: 32000, reasoning: 28000 } },
           { stopReason: "stop", response: "complete\\nApplied incremental edits.", usage: { output: 420 } },
         ],
       };
@@ -683,14 +701,14 @@ test("pi_exec handles length auto-continuation, partial output_limit, and pre-tr
     projectRoot: project,
     policy: {
       explicitPiRoutes: [
-        { provider: "google-vertex", model: "gemini-4-hydrogen", fixedEffort: "xhigh" },
+        { provider: "magpie", model: "workbuddy/kimi-k3.1-pro", fixedEffort: "high" },
       ],
     },
   });
 
   const contRes = await call("pi_exec", {
     prompt: "Apply package edits incrementally",
-    model: "gemini-4-hydrogen",
+    model: "workbuddy/kimi-k3.1-pro",
     cwd: project,
     readRoots: [project],
     contextFiles: [path.join(project, "controls.md")],
@@ -712,12 +730,12 @@ test("pi_exec handles length auto-continuation, partial output_limit, and pre-tr
     exhaustRunner,
     `export async function runMockPiTask() {
       return {
-        actualProvider: "google-vertex",
-        actualModel: "gemini-4-hydrogen",
-        actualEffort: "xhigh",
+        actualProvider: "magpie",
+        actualModel: "workbuddy/kimi-k3.1-pro",
+        actualEffort: "high",
         turns: [
-          { stopReason: "length", response: "", usage: { output: 65536, reasoning: 65533 } },
-          { stopReason: "length", response: "", usage: { output: 65536, reasoning: 65530 } },
+          { stopReason: "length", response: "", usage: { output: 32000, reasoning: 28000 } },
+          { stopReason: "length", response: "", usage: { output: 32000, reasoning: 28000 } },
         ],
       };
     }\n`,
@@ -725,14 +743,14 @@ test("pi_exec handles length auto-continuation, partial output_limit, and pre-tr
   );
 
   const wfPlan = await call("bridge_plan_dispatch", {
-    objective: "Hydrogen large package task",
+    objective: "Open-weight large package task",
     workload: "coupled_core_impl",
-    explicitModel: "google-vertex/gemini-4-hydrogen",
+    explicitModel: "magpie/workbuddy/kimi-k3.1-pro",
     cwd: project,
   });
   const wfTaskRes = await call("bridge_create_task", {
     planId: wfPlan.planId,
-    prompt: "Run Hydrogen workflow task",
+    prompt: "Run open-weight workflow task",
     cwd: project,
     readRoots: [project],
     writeRoots: ["."],
@@ -760,18 +778,18 @@ test("pi_exec handles length auto-continuation, partial output_limit, and pre-tr
     preTransportRunner,
     `export async function runMockPiTask() {
       return {
-        actualProvider: "google-vertex",
-        actualModel: "gemini-4-hydrogen",
+        actualProvider: "magpie",
+        actualModel: "workbuddy/kimi-k3.1-pro",
         beforeGenerationTransport: true,
         stopReason: "error",
-        errorMessage: "Unsupported Google thinking level mapping for google-vertex/gemini-4-hydrogen: xhigh -> xhigh",
+        errorMessage: "Unsupported thinking level mapping for magpie/workbuddy/kimi-k3.1-pro",
       };
     }\n`,
     "utf8"
   );
   const preErrRes = await call("pi_exec", {
     prompt: "Pre-transport adapter error test",
-    model: "gemini-4-hydrogen",
+    model: "workbuddy/kimi-k3.1-pro",
     cwd: project,
     readRoots: [project],
     _testRunnerModule: preTransportRunner,
@@ -787,19 +805,19 @@ test("pi_exec handles length auto-continuation, partial output_limit, and pre-tr
     upstreamErrRunner,
     `export async function runMockPiTask() {
       return {
-        actualProvider: "google-vertex",
-        actualModel: "gemini-4-hydrogen",
+        actualProvider: "magpie",
+        actualModel: "workbuddy/kimi-k3.1-pro",
         upstreamRequestAttempted: true,
         lastResponseStatus: 503,
         stopReason: "error",
-        errorMessage: "Vertex backend returned HTTP 503",
+        errorMessage: "Gateway backend returned HTTP 503",
       };
     }\n`,
     "utf8"
   );
   const upErrRes = await call("pi_exec", {
     prompt: "Upstream HTTP error test",
-    model: "gemini-4-hydrogen",
+    model: "workbuddy/kimi-k3.1-pro",
     cwd: project,
     readRoots: [project],
     _testRunnerModule: upstreamErrRunner,

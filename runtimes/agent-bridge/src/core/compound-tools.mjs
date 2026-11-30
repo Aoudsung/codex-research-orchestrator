@@ -6,7 +6,10 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  BridgeUserError,
+  REASONS,
   areModelsEquivalent,
+  isGeminiModelOrProvider,
   WAKEUP_DRIVERS,
 } from "../domain/model.mjs";
 import {
@@ -487,7 +490,7 @@ export function registerCompoundBridgeTools(
   addTool(
     {
       name: "bridge_dispatch",
-      description: "Atomic dispatch/resume/review/plan across codex, claude-code, antigravity, or pi with worker MCP isolation and warm pool reuse.",
+      description: "Atomic dispatch/resume/review/plan across codex, claude-code, antigravity, or pi (open-weight Kimi/DeepSeek only; PI Gemini disabled—use antigravity for Gemini) with worker MCP isolation and warm pool reuse.",
       annotations: MUTATING_ANNOTATIONS,
       inputSchema: {
         type: "object",
@@ -544,14 +547,22 @@ export function registerCompoundBridgeTools(
             "claude-code is disabled for automatic research planning unless invoked directly with action='exec'."
           );
         }
+        if (
+          selectedTarget === "pi" &&
+          (args.sessionMode === "pinned" ||
+            isGeminiModelOrProvider(selectedModel, args.provider, customAliases))
+        ) {
+          throw new BridgeUserError(
+            REASONS.MODEL_CHANNEL_MISMATCH,
+            "PI Gemini channel (target='pi' / pi_pinned / google-vertex) is disabled on this machine; dispatch Gemini models via target='antigravity'."
+          );
+        }
         const workload = args.workload || (args.blind ? "blind_review" : "coupled_core_impl");
         const explicitChannel =
           selectedTarget === "codex" || selectedTarget === "antigravity"
             ? selectedTarget
             : selectedTarget === "pi"
-              ? selectedModel && /gemini|carbon|argon/i.test(selectedModel)
-                ? "pi_pinned"
-                : "pi_task_explicit"
+              ? "pi_task_explicit"
               : null;
         const planReq = {
           objective: args.prompt || "",
@@ -609,18 +620,21 @@ export function registerCompoundBridgeTools(
         original?.metadata?.deliveryMode ||
         (action === "review" || isBlindWorkload ? "read_only" : "direct");
 
-      // Route PI directly to detached dual-mode PI worker
+      // Route PI directly to detached PI worker (open-weight magpie models only; Gemini on PI is disabled)
       if (selectedTarget === "pi") {
         const reqModel = selectedModel || dispatchPlan?.selectedModel;
+        const rawPiProvider = args.provider || original?.metadata?.provider || null;
+        if (
+          args.sessionMode === "pinned" ||
+          isGeminiModelOrProvider(reqModel, rawPiProvider, customAliases)
+        ) {
+          throw new BridgeUserError(
+            REASONS.MODEL_CHANNEL_MISMATCH,
+            `PI Gemini channel (target="pi") is disabled on this machine: '${reqModel || rawPiProvider || "pinned"}' cannot run via PI. Dispatch Gemini models through target="antigravity" instead.`
+          );
+        }
         const explicitPiRoute = reqModel ? getExplicitPiRoute(policy, reqModel) : null;
-        const reqMode =
-          args.sessionMode ||
-          original?.metadata?.sessionMode ||
-          (explicitPiRoute
-            ? "task_explicit"
-            : reqModel && /gemini|carbon|argon/i.test(reqModel)
-              ? "pinned"
-              : "task_explicit");
+        const reqMode = args.sessionMode || original?.metadata?.sessionMode || "task_explicit";
         const task =
           original ||
           bridgeDb.createTask({
@@ -640,7 +654,7 @@ export function registerCompoundBridgeTools(
               executor: "pi",
               runner: "pi",
               sessionMode: reqMode,
-              provider: args.provider || explicitPiRoute?.provider || (reqMode === "pinned" ? "google-vertex" : "magpie"),
+              provider: args.provider || explicitPiRoute?.provider || "magpie",
               ...(selectedEffort ? { effort: selectedEffort } : {}),
               ...(args.blind ? { isolationProfile: "blind", taskKind: "blind_review" } : {}),
             },

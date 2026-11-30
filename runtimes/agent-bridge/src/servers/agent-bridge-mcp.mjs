@@ -31,7 +31,7 @@ const server = new McpStdioServer({
   name: "agent-bridge",
   version: "2.0.0",
   instructions:
-    "Unified multi-agent bridge (V2): use bridge_dispatch for 1-call plan/isolation/warm-pool execution across codex, claude-code, antigravity, and pi; bridge_collaborate for Boost/Swarm/Teamwork; bridge_inbox and bridge_deliver for messaging/patches/receipts; bridge_status for read-only inspection.",
+    "Unified multi-agent bridge (V2): use bridge_dispatch for 1-call plan/isolation/warm-pool execution across codex, claude-code, antigravity, and pi (target='pi' is restricted to open-weight Kimi/DeepSeek via magpie; PI Gemini is disabled—route all Gemini models to target='antigravity'); bridge_collaborate for Boost/Swarm/Teamwork; bridge_inbox and bridge_deliver for messaging/patches/receipts; bridge_status for read-only inspection.",
 });
 
 const localDb = new BridgeDatabase(dbPath);

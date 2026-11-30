@@ -131,7 +131,7 @@ class ResearchLintTests(unittest.TestCase):
         )
         self.assertEqual(1, proc.returncode)
 
-    def test_route_001_ignores_historical_and_negated_dyschop_and_allows_pinned_pi_gemini(self):
+    def test_route_001_ignores_historical_and_negated_dyschop_and_warns_on_pi_gemini(self):
         (self.project / "AGENTS.md").write_text(
             "# Workspace\n监控使用 default/explorer + gpt-6-luna low；禁止把 agent_type=\"Luna\" 当作执行或监控角色。\n",
             encoding="utf-8",
@@ -140,33 +140,16 @@ class ResearchLintTests(unittest.TestCase):
             "# Controls\n"
             "forbid_claude_code: true\n"
             "## 常驻协作与路由政策\n"
-            "新Gemini调用优先用户固定PI会话，使用Magpie auto来源，禁Dyschop。\n"
+            "Gemini 统一走 Antigravity，PI 仅使用 Magpie auto 开源权重模型，禁 Dyschop。\n"
             "## 历史指令\n"
             "旧版本曾用 dyschop/kimi-k2，已废弃。\n",
             encoding="utf-8",
         )
         pi_dir = self.project / ".pi"
         pi_dir.mkdir(parents=True)
-        (pi_dir / "model-sessions.json").write_text(
-            json.dumps({
-                "sessions": {
-                    "carbon": {
-                        "provider": "google-vertex",
-                        "model": "gemini-4-carbon",
-                        "sessionId": "00000000-0000-7000-8000-000000000002",
-                        "cwd": str(self.project),
-                    }
-                },
-                "previousOrchestratorSession": {
-                    "provider": "dyschop",
-                    "status": "historical_not_selected_for_future_dispatch",
-                },
-            }),
-            encoding="utf-8",
-        )
         (pi_dir / "execution-sessions.json").write_text(
             json.dumps({
-                "authority": "User-selected auto entries; Dyschop forbidden",
+                "authority": "User-selected auto entries; Dyschop forbidden; PI Gemini disabled",
                 "sessions": {
                     "kimi": {"provider": "magpie", "model": "auto/kimi-k3.1-pro", "cwd": str(self.project)},
                 },
@@ -179,14 +162,32 @@ class ResearchLintTests(unittest.TestCase):
         (self.project / ".agent-bridge").mkdir(exist_ok=True)
         (self.project / ".agent-bridge" / "collaborators.json").write_text(
             json.dumps({
-                "authority": "PI(magpie auto/*, no dyschop)",
-                "channelPreferences": {"gemini": ["pi_pinned", "antigravity_pinned"]},
+                "authority": "PI(magpie auto/*, no dyschop, no Gemini)",
+                "channelPreferences": {"gemini": ["antigravity_pinned"]},
             }),
             encoding="utf-8",
         )
 
         rep = research_lint.lint_project(self.project, strict=True)
         self.assertTrue(rep["ok"], f"Expected clean lint, got {rep['findings']}")
+
+        # Adding Gemini / google-vertex into .pi/model-sessions.json must trigger ROUTE-001 warning
+        (pi_dir / "model-sessions.json").write_text(
+            json.dumps({
+                "sessions": {
+                    "carbon": {
+                        "provider": "google-vertex",
+                        "model": "gemini-4-carbon",
+                        "sessionId": "00000000-0000-7000-8000-000000000002",
+                        "cwd": str(self.project),
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        rep_bad = research_lint.lint_project(self.project, strict=True)
+        self.assertFalse(rep_bad["ok"])
+        self.assertTrue(any("PI Gemini channel is disabled" in f["message"] for f in rep_bad["findings"]))
 
     def test_route_002_and_route_003_context_aware_guards(self):
         (self.project / "AGENTS.md").write_text(

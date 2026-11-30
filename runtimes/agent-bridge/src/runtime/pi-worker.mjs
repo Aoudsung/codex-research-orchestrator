@@ -226,6 +226,16 @@ function buildDynamicPiTools({ Type, projectRoot, readRoots, writeRoots, denyRoo
 }
 
 async function loadPiRuntime({ spec }) {
+  if (
+    /(?:^|[^a-z0-9])(?:gemini|carbon|argon|neon|hydrogen)(?:$|[^a-z0-9])/i.test(
+      `${spec?.model || ""} ${spec?.provider || ""}`
+    ) ||
+    /^google/i.test(String(spec?.provider || "").trim())
+  ) {
+    throw new Error(
+      `PI Gemini channel is disabled on this machine: '${spec?.model || spec?.provider}' cannot execute in pi-worker; use Antigravity instead.`
+    );
+  }
   if (spec.testRunnerModule && process.env.AGENT_BRIDGE_ALLOW_TEST_RUNNER === "1") {
     const mod = await import(pathToFileURL(spec.testRunnerModule).href);
     return mod;

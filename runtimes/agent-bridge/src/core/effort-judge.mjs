@@ -8,6 +8,7 @@ import {
   BridgeUserError,
   REASONS,
   canonicalModelIdentity,
+  isGeminiModelOrProvider,
   sha256Hex,
 } from "../domain/model.mjs";
 
@@ -76,10 +77,7 @@ async function queryPiSupportedEfforts({ model, provider = null, policy = null }
       const runtime = await ModelRuntime.create({
         allowModelNetwork: false,
       });
-      const catalogProvider =
-        provider === "antigravity"
-          ? "google-vertex"
-          : provider || (/gemini/i.test(model) ? "google-vertex" : "magpie");
+      const catalogProvider = provider || "magpie";
       const modCandidates = [
         model,
         `auto/${model}`,
@@ -454,10 +452,23 @@ export async function judgeTaskEffort({
     bridgeDb.admitExecution();
   }
 
+  if (
+    ["pi", "pi_pinned", "pi_task_explicit"].includes(selectedChannel) &&
+    isGeminiModelOrProvider(targetModel, provider, policy?.modelAliases)
+  ) {
+    throw new BridgeUserError(
+      REASONS.MODEL_CHANNEL_MISMATCH,
+      `PI Gemini channel ('${selectedChannel}') is disabled on this machine; judge/dispatch Gemini model '${targetModel}' on 'antigravity'.`
+    );
+  }
+
   let allowedEfforts;
   if (typeof catalogProvider === "function") {
     allowedEfforts = await catalogProvider({ targetModel, selectedChannel, provider, policy });
-  } else if (["pi_pinned", "pi_task_explicit", "antigravity"].includes(selectedChannel)) {
+  } else if (selectedChannel === "antigravity") {
+    allowedEfforts =
+      policy?.supportedEffortsByModel?.[canonModel] || ["low", "medium", "high", "xhigh"];
+  } else if (["pi_pinned", "pi_task_explicit"].includes(selectedChannel)) {
     allowedEfforts = await queryPiSupportedEfforts({ model: targetModel, provider, policy });
   } else {
     const res = await runCodexAppServerRpc({ cwd, catalogOnly: true, targetModel });

@@ -514,7 +514,7 @@ def _check_routing_and_pi(project: Path, controls_text: str, findings: list[dict
             if _has_active_dyschop(serialized):
                 findings.append(_finding("ROUTE-001", "error", rel, f"{rel} uses banned 'dyschop/*' gateway."))
 
-            # Permit user-pinned project Gemini PI sessions; flag unpinned Gemini or any GPT/Codex/Astra in PI
+            # Disallow both GPT/Codex/Astra and Gemini/google-vertex inside PI (PI is open-weight magpie only)
             if re.search(r'"model"\s*:\s*"[^"]*(?:gpt-|codex|astra)', serialized):
                 findings.append(
                     _finding(
@@ -524,26 +524,15 @@ def _check_routing_and_pi(project: Path, controls_text: str, findings: list[dict
                         f"{rel} routes GPT/Codex/Astra inside PI; keep GPT exclusively in Codex.",
                     )
                 )
-            elif re.search(r'"model"\s*:\s*"[^"]*(?:gemini|carbon|argon)', serialized):
-                sessions_map = cleaned_payload.get("sessions") if isinstance(cleaned_payload, dict) else None
-                unpinned_found = False
-                if isinstance(sessions_map, dict) and sessions_map:
-                    for entry in sessions_map.values():
-                        if isinstance(entry, dict) and re.search(r"gemini|carbon|argon", str(entry.get("model") or ""), re.IGNORECASE):
-                            if not _is_pinned_project_session(entry, proj_resolved):
-                                unpinned_found = True
-                                break
-                elif not _is_pinned_project_session(cleaned_payload, proj_resolved):
-                    unpinned_found = True
-                if unpinned_found:
-                    findings.append(
-                        _finding(
-                            "ROUTE-001",
-                            "warning",
-                            rel,
-                            f"{rel} configures unpinned/external-cwd Gemini in PI; PI Gemini requires a pinned project session (otherwise fall back to Antigravity).",
-                        )
+            elif re.search(r'"model"\s*:\s*"[^"]*(?:gemini|carbon|argon|neon|hydrogen)|"provider"\s*:\s*"google', serialized):
+                findings.append(
+                    _finding(
+                        "ROUTE-001",
+                        "warning",
+                        rel,
+                        f"{rel} configures Gemini/Google inside PI; PI Gemini channel is disabled—route Gemini exclusively via Antigravity.",
                     )
+                )
 
             if isinstance(cleaned_payload, dict):
                 cwds = []

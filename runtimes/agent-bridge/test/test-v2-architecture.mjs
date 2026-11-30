@@ -675,6 +675,24 @@ if (args[0] === "app-server") {
   const classified = classifyExecutionError("", 'Quoted from rules.md: "approval required before deploy"');
   assert.notEqual(classified.category, "MCP_OR_FS_PERMISSION_DENIED");
 
+  // PI Gemini hard-block on V2 bridge_dispatch (both exec and plan_only)
+  for (const badArgs of [
+    { target: "pi", model: "gemini-4-carbon", prompt: "blocked" },
+    { target: "pi", model: "gemini-4-neon", provider: "google-vertex", prompt: "blocked" },
+    { action: "plan_only", target: "pi", model: "gemini-4-argon", prompt: "blocked" },
+    { target: "pi", sessionMode: "pinned", model: "auto/kimi-k3.1-pro", prompt: "blocked" },
+  ]) {
+    await assert.rejects(
+      client.request("tools/call", {
+        callerAgent: "codex",
+        toolProfile: "compact",
+        name: "bridge_dispatch",
+        arguments: { ...badArgs, cwd: tmpDir },
+      }),
+      /PI Gemini channel.*disabled/i
+    );
+  }
+
   // Boost fixes: 60k multibyte UTF-8 roundtrip, blind workload aliases, claim error reservation rollback, and agy -p prompt
   const bigPrompt = "审".repeat(60_000);
   const utf8Res = await client.request("tools/call", {

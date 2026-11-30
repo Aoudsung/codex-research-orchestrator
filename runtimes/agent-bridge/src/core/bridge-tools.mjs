@@ -5,8 +5,10 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { PHASE_LABELS } from "./bridge-db.mjs";
 import {
+  BridgeUserError,
   HANDOFF_REASON_CODES,
   ISOLATION_PROFILES,
+  REASONS,
   SUBSCRIPTION_MODES,
   WAKEUP_DRIVERS,
   areModelsEquivalent,
@@ -2000,7 +2002,7 @@ export function registerBridgeTools(
   registerBridgeTool(
     {
       name: "pi_exec",
-      description: "Launch a bound PI worker.",
+      description: "Launch a bound PI open-weight worker (Kimi/DeepSeek via magpie only; PI Gemini is disabled—use antigravity_exec for Gemini).",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -2051,40 +2053,30 @@ export function registerBridgeTools(
       if (!task) {
         const policy = bridgeDb.getCollaboratorPolicy(cwd);
         const reqModel = args.model || planned?.selectedModel || null;
-        const explicitPiRoute = reqModel ? getExplicitPiRoute(policy, reqModel) : null;
-        const reqMode =
-          args.sessionMode ||
-          planned?.sessionMode ||
-          (explicitPiRoute
-            ? "task_explicit"
-            : reqModel && /gemini|carbon|argon/i.test(reqModel)
-              ? "pinned"
-              : "task_explicit");
-        let matchedPinned = null;
-        if (reqMode === "pinned" && policy?.pinnedSessions?.pi) {
-          for (const entry of Object.values(policy.pinnedSessions.pi)) {
-            if (
-              entry &&
-              ((args.sessionId && entry.sessionId === args.sessionId) ||
-                (reqModel &&
-                  entry.model &&
-                  areModelsEquivalent(reqModel, entry.model, policy.modelAliases || null)))
-            ) {
-              matchedPinned = entry;
-              break;
-            }
-          }
+        if (
+          args.sessionMode === "pinned" ||
+          /(?:^|[^a-z0-9])(?:gemini|carbon|argon|neon|hydrogen)(?:$|[^a-z0-9])/i.test(
+            `${reqModel || ""} ${args.provider || ""}`
+          ) ||
+          /^google/i.test(String(args.provider || "").trim())
+        ) {
+          throw new BridgeUserError(
+            REASONS.MODEL_CHANNEL_MISMATCH,
+            `PI Gemini channel (pi_exec / target="pi") is disabled on this machine: '${reqModel || args.provider || "pinned"}' must be dispatched via antigravity_exec / target="antigravity".`
+          );
         }
+        const explicitPiRoute = reqModel ? getExplicitPiRoute(policy, reqModel) : null;
+        const reqMode = args.sessionMode || planned?.sessionMode || "task_explicit";
+        const matchedPinned = null;
         const resolvedSessionId =
-          args.sessionId || planned?.targetSessionId || matchedPinned?.sessionId || null;
+          args.sessionId || planned?.targetSessionId || null;
         const resolvedSessionPath =
-          args.sessionPath || planned?.sessionPath || matchedPinned?.sessionPath || null;
+          args.sessionPath || planned?.sessionPath || null;
         const reqProvider =
           args.provider ||
           planned?.provider ||
-          matchedPinned?.provider ||
           explicitPiRoute?.provider ||
-          (reqMode === "pinned" ? "google-vertex" : "magpie");
+          "magpie";
         const resolvedEffort =
           args.effort || planned?.selectedEffort || explicitPiRoute?.fixedEffort || null;
         const writeRoots = args.writeRoots || [];

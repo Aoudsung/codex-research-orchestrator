@@ -5,6 +5,7 @@ import {
   REASONS,
   SUBSCRIPTION_MODES,
   isBlindIsolated,
+  isGeminiModelOrProvider,
   normalizeModelId,
   resolveCognitiveProfile,
   resolveIsolationProfile,
@@ -251,10 +252,12 @@ export function validateModelRoleAndChannel({
   const effectiveChannel =
     rawProvider === "pi" ||
     rawProvider === "magpie" ||
+    rawProvider.startsWith("google") ||
     metadata?.channel === "pi" ||
+    metadata?.channel === "pi_pinned" ||
+    metadata?.channel === "pi_task_explicit" ||
     metadata?.runner === "pi" ||
-    metadata?.executor === "pi" ||
-    (rawProvider === "google-vertex" && Boolean(metadata?.sessionPath))
+    metadata?.executor === "pi"
       ? "pi"
       : assignedTo;
   const effectiveRole = String(
@@ -297,7 +300,11 @@ export function validateModelRoleAndChannel({
     return { ok: true, enforced: false };
   }
 
-  const isGeminiFamily = /\b(?:gemini|carbon|argon)\b/i.test(normModel);
+  const isGeminiFamily = isGeminiModelOrProvider(
+    requiredModel,
+    rawProvider,
+    collaboratorPolicy?.modelAliases
+  );
   const isGptFamily = /\b(?:gpt-|codex|astra|luna|sol\b)/i.test(normModel);
   const isPiOpenFamily = /\b(?:kimi|deepseek|moonshot)\b/i.test(normModel);
 
@@ -309,40 +316,23 @@ export function validateModelRoleAndChannel({
     );
   }
   if (effectiveChannel === "pi" && isGeminiFamily) {
-    const explicitPiRoute = getExplicitPiRoute(collaboratorPolicy, requiredModel);
-    if (explicitPiRoute && (rawProvider !== explicitPiRoute.provider || metadata?.sessionMode !== "task_explicit")) {
-      throw new BridgeUserError(
-        REASONS.MODEL_CHANNEL_MISMATCH,
-        `Registered PI model '${requiredModel}' requires task_explicit execution via '${explicitPiRoute.provider}'.`
-      );
-    }
-    const hasPinnedSessionBinding = Boolean(
-      metadata?.requiredConversationId ||
-        metadata?.sessionId ||
-        metadata?.sessionPath ||
-        metadata?.pinnedSession === true ||
-        policyFlags?.allowAdhocPiGemini === true ||
-        explicitPiRoute
+    throw new BridgeUserError(
+      REASONS.MODEL_CHANNEL_MISMATCH,
+      `PI Gemini channel is disabled on this machine: Gemini model '${requiredModel || rawProvider}' cannot run via target="pi" / pi_exec. Dispatch Gemini through target="antigravity" instead.`,
+      { assignedTo, effectiveChannel, requiredModel, provider: rawProvider }
     );
-    if (policyFlags?.requirePinnedPiGemini !== false && !hasPinnedSessionBinding) {
-      throw new BridgeUserError(
-        REASONS.MODEL_CHANNEL_MISMATCH,
-        `Gemini '${requiredModel}' in PI requires a user-pinned project PI session (bind sessionId/sessionPath) or pinned Antigravity fallback; unpinned ad-hoc PI Gemini sessions are disallowed.`,
-        { assignedTo, effectiveChannel, requiredModel }
-      );
-    }
   }
   if (effectiveChannel === "antigravity" && (isGptFamily || isPiOpenFamily)) {
     throw new BridgeUserError(
       REASONS.MODEL_CHANNEL_MISMATCH,
-      `Model '${requiredModel}' cannot run via Antigravity: GPT uses Codex and Kimi/DeepSeek use PI sessions; Antigravity is for Gemini (pinned fallback or dedicated Antigravity assignment).`,
+      `Model '${requiredModel}' cannot run via Antigravity: GPT uses Codex and Kimi/DeepSeek use PI sessions; Antigravity is exclusively for Gemini.`,
       { assignedTo, requiredModel }
     );
   }
   if (assignedTo === "codex" && isGeminiFamily) {
     throw new BridgeUserError(
       REASONS.MODEL_CHANNEL_MISMATCH,
-      `Gemini model '${requiredModel}' should run via its pinned PI session (or pinned Antigravity fallback), not a Codex worker session.`,
+      `Gemini model '${requiredModel}' must run via Antigravity (PI Gemini is disabled), not a Codex worker session.`,
       { assignedTo, requiredModel }
     );
   }

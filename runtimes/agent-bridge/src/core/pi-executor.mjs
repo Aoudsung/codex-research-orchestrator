@@ -9,6 +9,7 @@ import {
   REASONS,
   areModelsEquivalent,
   canonicalModelIdentity,
+  isGeminiModelOrProvider,
 } from "../domain/model.mjs";
 import { getExplicitPiRoute } from "../domain/dispatch-planner.mjs";
 import { workflowNotificationSessions } from "../domain/task-workflow.mjs";
@@ -334,7 +335,17 @@ export function preparePiExecutionSpec({
   if (/dyschop/i.test(`${provider || ""} ${reqModel}`)) {
     throw new BridgeUserError(
       REASONS.MODEL_CHANNEL_MISMATCH,
-      "Legacy 'dyschop/*' gateway is prohibited in pi_exec; use magpie 'auto/*' or pinned Google-Vertex PI session."
+      "Legacy 'dyschop/*' gateway is prohibited in pi_exec; use magpie 'auto/*' open-weight models."
+    );
+  }
+  if (
+    sessionMode === "pinned" ||
+    task?.metadata?.sessionMode === "pinned" ||
+    isGeminiModelOrProvider(reqModel, provider || task?.metadata?.provider, policy?.modelAliases)
+  ) {
+    throw new BridgeUserError(
+      REASONS.MODEL_CHANNEL_MISMATCH,
+      `PI Gemini channel (target="pi" / pi_exec / pi_pinned / google-vertex) is disabled on this machine: '${reqModel}' cannot run via PI. Dispatch Gemini models through Antigravity instead.`
     );
   }
 
@@ -379,11 +390,10 @@ export function preparePiExecutionSpec({
       `Registered PI model '${reqModel}' requires task_explicit execution via '${explicitPiRoute.provider}' without a pinned session.`
     );
   }
-  const isGemini = /\b(?:gemini|carbon|argon)\b/i.test(canon);
-  if (effectiveMode === "task_explicit" && isGemini && !policy?.allowAdhocPiGemini && !explicitPiRoute) {
+  if (isGeminiModelOrProvider(reqModel, finalProvider, policy?.modelAliases)) {
     throw new BridgeUserError(
       REASONS.MODEL_CHANNEL_MISMATCH,
-      `Gemini '${reqModel}' in PI requires a user-pinned session from collaborators.json (sessionMode='pinned'); use pinned Antigravity fallback instead of ad-hoc PI Gemini.`
+      `PI Gemini channel is disabled on this machine: '${reqModel}' (${finalProvider}) cannot run via PI; use Antigravity instead.`
     );
   }
 

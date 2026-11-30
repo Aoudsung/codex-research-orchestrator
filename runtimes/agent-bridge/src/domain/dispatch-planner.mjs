@@ -4,6 +4,7 @@ import {
   REASONS,
   areModelsEquivalent,
   canonicalModelIdentity,
+  isGeminiModelOrProvider,
   normalizeModelId,
 } from "./model.mjs";
 
@@ -53,7 +54,7 @@ const LUNA_MODEL = "gpt-6-luna";
 const WEB_PRO_MODEL = "chatgpt-pro";
 const OPEN_WEIGHT_MODELS = ["auto/deepseek-v4.1-flash", "auto/kimi-k3.1-pro"];
 const GEMINI_MODELS = { carbon: "gemini-4-carbon", argon: "gemini-4-argon" };
-const GEMINI_CHANNELS = ["pi_pinned", "antigravity"];
+const GEMINI_CHANNELS = ["antigravity"];
 const onChannel = (workload) => ({ workload, explicitChannelOnly: true });
 const atScale = (workload, contextScale) => ({ workload, contextScales: [contextScale] });
 
@@ -154,8 +155,9 @@ export function validateModelCatalog(catalog, policy = null) {
   return catalog;
 }
 
-/** Exact identities explicitly authorized for task-scoped PI execution. */
+/** Exact identities explicitly authorized for task-scoped PI execution (Gemini/Google on PI is disabled). */
 export function getExplicitPiRoute(policy, model) {
+  if (isGeminiModelOrProvider(model, null, policy?.modelAliases)) return null;
   const routes = Array.isArray(policy?.explicitPiRoutes) ? policy.explicitPiRoutes : [];
   return (
     routes.find(
@@ -164,6 +166,7 @@ export function getExplicitPiRoute(policy, model) {
         entry.provider &&
         typeof entry?.model === "string" &&
         entry.model &&
+        !isGeminiModelOrProvider(entry.model, entry.provider, policy?.modelAliases) &&
         !/dyschop/i.test(`${entry.provider}/${entry.model}`) &&
         (model === entry.model || model === `${entry.provider}/${entry.model}`)
     ) || null
@@ -231,60 +234,20 @@ function getPinnedGeminiEntry({ policy, model, channels, explicitChannel, isCola
     };
   }
 
-  const preferred = explicitChannel ? [explicitChannel] :
-    (policy?.channelPreferences?.gemini || ["pi_pinned", "antigravity"]);
+  const preferred = explicitChannel
+    ? [explicitChannel]
+    : (policy?.channelPreferences?.gemini || ["antigravity"]);
   const permitted = preferred
-    .map((channel) => channel === "antigravity_pinned" ? "antigravity" : channel)
-    .filter((channel) => channels.includes(channel));
-  const piBusyTask = piEntry?.sessionId && permitted.includes("pi_pinned")
-    ? activeTasks.find((task) => !TERMINAL_STATUSES.has(task.status) && (
-        task.bound_conversation_id === piEntry.sessionId ||
-        task.required_conversation_id === piEntry.sessionId ||
-        ((task.metadata?.channel === "pi_pinned" ||
-          task.metadata?.executor === "pi" || task.metadata?.runner === "pi") &&
-          canonicalModelIdentity(task.required_model || task.actual_model, aliases) === canon)
-      ))
-    : null;
-  const piBusy = piEntry?.sessionId && permitted.includes("pi_pinned") &&
-    (piBusyTask || busySet.has(piEntry.sessionId));
-  const piBusyMessage = piBusy
-    ? `Pinned PI session ${piEntry.sessionId} busy${piBusyTask ? ` with ${piBusyTask.id}` : ""}.`
-    : null;
+    .map((channel) => (channel === "antigravity_pinned" ? "antigravity" : channel))
+    .filter((channel) => channel === "antigravity" && channels.includes(channel));
 
-  for (const channel of permitted) {
-    if (channel === "pi_pinned" && piEntry?.sessionId && !piBusy) {
-      assertPinnedModel(piEntry, model, aliases);
-      return {
-        ...base,
-        channel,
-        provider: piEntry.provider || "google-vertex",
-        executor: "pi",
-        sessionMode: "pinned",
-        targetSessionId: piEntry.sessionId,
-        sessionPath: piEntry.sessionPath || null,
-        preserveExistingConfiguration: piEntry.preserveExistingConfiguration ?? true,
-        preserveProjectRetryAndCompactionSettings:
-          piEntry.preserveProjectRetryAndCompactionSettings ?? true,
-        maxConcurrentCalls: piEntry.maxConcurrentCalls ?? 1,
-        selectedModel: piEntry.model || model,
-        allowedModelAliases: resolveAliasesForModel(model, aliases),
-        piBusyFallbackApplied: false,
-      };
-    }
-    if (channel === "antigravity" && agyEntry?.conversationId) {
-      return bindAntigravity(agyEntry, piBusyMessage
-        ? `${piBusyMessage} Selected the pinned Antigravity conversation for the same model.`
-        : null);
-    }
-  }
-
-  if (piBusy) {
-    throw new BridgeUserError(REASONS.PI_SESSION_BUSY, piBusyMessage);
+  if (permitted.includes("antigravity") && agyEntry?.conversationId) {
+    return bindAntigravity(agyEntry);
   }
   if (permitted.includes("antigravity")) return bindAntigravity(null);
   throw new BridgeUserError(
     REASONS.MODEL_CHANNEL_MISMATCH,
-    `No authorized pinned session is available for '${model}' on '${permitted.join(", ") || channels.join(", ")}'.`
+    `PI Gemini channel is disabled on this machine; route Gemini model '${model}' through 'antigravity'.`
   );
 }
 
@@ -456,17 +419,14 @@ function authorizedChannels(model, aliases, policy) {
   if (areModelsEquivalent(model, LUNA_MODEL, aliases)) return ["codex"];
   if (areModelsEquivalent(model, WEB_PRO_MODEL, aliases)) return ["web_pro"];
   if (/\b(?:gpt-|codex|astra|sol\b)/.test(identity)) return ["codex"];
-  if (Object.values(GEMINI_MODELS).some((item) => areModelsEquivalent(model, item, aliases))) {
-    return GEMINI_CHANNELS;
+  if (isGeminiModelOrProvider(model, null, aliases)) {
+    return ["antigravity"];
   }
   if (OPEN_WEIGHT_MODELS.some((item) => areModelsEquivalent(model, item, aliases))) return ["pi_task_explicit"];
   const registered = getExplicitPiRoute(policy, model);
   if (registered && model === `${registered.provider}/${registered.model}`) return ["pi_task_explicit"];
-  if (/\b(?:gemini|carbon|argon)\b/.test(identity)) {
-    return [...GEMINI_CHANNELS, ...(registered ? ["pi_task_explicit"] : [])];
-  }
   if (/\b(?:kimi|deepseek|moonshot)\b/.test(identity)) return registered ? ["pi_task_explicit"] : [];
-  return ["codex", "antigravity", "pi_pinned", ...(registered ? ["pi_task_explicit"] : [])];
+  return ["codex", "antigravity", ...(registered ? ["pi_task_explicit"] : [])];
 }
 
 /**
@@ -496,6 +456,22 @@ export function selectDispatchCandidate(request = {}, context = {}) {
   const catalog = projectCatalog === undefined ? DEFAULT_MODEL_CATALOG : validateModelCatalog(projectCatalog, policy);
   const entries = Object.entries(catalog);
 
+  if (explicitChannel === "pi_pinned") {
+    throw new BridgeUserError(
+      REASONS.MODEL_CHANNEL_MISMATCH,
+      "PI Gemini / pi_pinned channel is disabled on this machine; dispatch Gemini models via 'antigravity'."
+    );
+  }
+  if (
+    explicitChannel === "pi_task_explicit" &&
+    explicitModel &&
+    isGeminiModelOrProvider(explicitModel, null, aliases)
+  ) {
+    throw new BridgeUserError(
+      REASONS.MODEL_CHANNEL_MISMATCH,
+      `PI Gemini channel is disabled on this machine: '${explicitModel}' must run via 'antigravity', never target='pi'.`
+    );
+  }
   if (explicitChannel && !CHANNELS.includes(explicitChannel)) {
     throw new BridgeUserError(REASONS.MODEL_CHANNEL_MISMATCH, `Unknown dispatch channel '${explicitChannel}'.`);
   }

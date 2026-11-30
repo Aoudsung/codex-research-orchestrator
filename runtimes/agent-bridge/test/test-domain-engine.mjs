@@ -1155,16 +1155,29 @@ test("16. Runtime intake lint guards: negation stripping, channels, carbon/luna 
       }),
     (err) => err instanceof BridgeUserError && err.code === REASONS.MODEL_CHANNEL_MISMATCH
   );
-  const pinnedPiGemini = engine.createTask({
-    taskId: "good-channel-pi-pinned-gemini",
+  // Even with a pinned sessionId, PI Gemini is disabled machine-wide; only Antigravity is allowed
+  assert.throws(
+    () =>
+      engine.createTask({
+        taskId: "bad-channel-pi-pinned-gemini",
+        fromAgent: "codex",
+        assignedTo: "antigravity",
+        requiredModel: "gemini-4-carbon",
+        requiredConversationId: "00000000-0000-7000-8000-000000000002",
+        metadata: { provider: "pi", sessionId: "00000000-0000-7000-8000-000000000002" },
+        prompt: "Co-design sample causal optimization",
+      }),
+    (err) => err instanceof BridgeUserError && err.code === REASONS.MODEL_CHANNEL_MISMATCH
+  );
+  const agyGemini = engine.createTask({
+    taskId: "good-channel-agy-gemini",
     fromAgent: "codex",
     assignedTo: "antigravity",
     requiredModel: "gemini-4-carbon",
-    requiredConversationId: "00000000-0000-7000-8000-000000000002",
-    metadata: { provider: "pi", sessionId: "00000000-0000-7000-8000-000000000002" },
+    requiredConversationId: "00000000-0000-4000-8000-000000000004",
     prompt: "Co-design sample causal optimization",
   });
-  assert.equal(pinnedPiGemini.id, "good-channel-pi-pinned-gemini");
+  assert.equal(agyGemini.id, "good-channel-agy-gemini");
   assert.throws(
     () =>
       engine.createTask({

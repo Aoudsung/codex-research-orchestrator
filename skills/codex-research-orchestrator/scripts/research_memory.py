@@ -118,7 +118,8 @@ def compile_collaboration_recovery_card(project_root: Path):
 
     collab_ver = str(reg.get("collaborationPolicyVersion") or "unversioned")
     epoch = str(reg.get("protocolEpoch") or "unspecified")
-    gemini_pref = reg.get("channelPreferences", {}).get("gemini") or ["pi_pinned", "antigravity_pinned"]
+    raw_gemini_pref = reg.get("channelPreferences", {}).get("gemini") or ["antigravity_pinned"]
+    gemini_pref = [x for x in raw_gemini_pref if x not in ("pi_pinned", "pi", "pi_task_explicit")] or ["antigravity_pinned"]
     gemini_str = " -> ".join(str(x) for x in gemini_pref)
 
     in_flight = []
@@ -169,7 +170,7 @@ def compile_collaboration_recovery_card(project_root: Path):
     in_flight_str = "none" if not in_flight else ", ".join(in_flight[:4]) + (f" (+{len(in_flight) - 4} more)" if len(in_flight) > 4 else "")
     lines = [
         f"[Collaboration Recovery] policy={collab_ver} | epoch={epoch}",
-        f"Collaborators: WebPro(project) | Gemini Carbon/Argon({gemini_str}) | Codex(Astra, 6.1-Sol, gpt-6-luna low via default|explorer; agent_type=Luna=effort_judge_only) | PI(magpie auto/kimi-k3.1-pro, auto/deepseek-v4.1-flash; no dyschop)",
+        f"Collaborators: WebPro(project) | Gemini Carbon/Argon/Neon({gemini_str}; PI Gemini disabled) | Codex(Astra, 6.2-Sol, gpt-6-luna low via default|explorer; agent_type=Luna=effort_judge_only) | PI(magpie auto/kimi-k3.1-pro, auto/deepseek-v4.1-flash only; no Gemini, no dyschop)",
     ]
     if special_items:
         lines.append("Special/Retiring: " + "; ".join(special_items))

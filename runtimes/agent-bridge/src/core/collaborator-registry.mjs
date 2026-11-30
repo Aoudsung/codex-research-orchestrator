@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { BUILTIN_MODEL_EQUIVALENCE_GROUPS, BridgeUserError, REASONS } from "../domain/model.mjs";
+import {
+  BUILTIN_MODEL_EQUIVALENCE_GROUPS,
+  BridgeUserError,
+  REASONS,
+  isGeminiModelOrProvider,
+} from "../domain/model.mjs";
 import { validateModelCatalog } from "../domain/dispatch-planner.mjs";
 
 const TERMINAL_TASK_STATUSES = new Set(["completed", "failed", "cancelled"]);
@@ -74,6 +79,31 @@ function defaultAliasMap() {
   return map;
 }
 
+function sanitizeGeminiChannelPrefs(raw) {
+  const filtered = (Array.isArray(raw) ? raw : []).filter(
+    (c) => typeof c === "string" && c !== "pi_pinned" && c !== "pi" && c !== "pi_task_explicit"
+  );
+  return filtered.length > 0 ? filtered : ["antigravity_pinned"];
+}
+
+function sanitizeExplicitPiRoutes(routes, aliases = null) {
+  if (!Array.isArray(routes)) return [];
+  return routes.filter(
+    (r) => r && !isGeminiModelOrProvider(r.model, r.provider, aliases)
+  );
+}
+
+function sanitizePiPinnedSessions(piMap, aliases = null) {
+  if (!piMap || typeof piMap !== "object") return {};
+  const kept = {};
+  for (const [k, v] of Object.entries(piMap)) {
+    if (!v || typeof v !== "object") continue;
+    if (isGeminiModelOrProvider(v.model || k, v.provider, aliases)) continue;
+    kept[k] = v;
+  }
+  return kept;
+}
+
 function mergeLegacySessionFiles(projectRoot) {
   const piMeta = readJsonSafe(path.join(projectRoot, ".pi", "model-sessions.json"));
   const agyMeta = readJsonSafe(
@@ -81,20 +111,7 @@ function mergeLegacySessionFiles(projectRoot) {
   );
   if (!piMeta && !agyMeta) return null;
 
-  const piSessions = {};
-  if (piMeta?.sessions && typeof piMeta.sessions === "object") {
-    for (const [k, v] of Object.entries(piMeta.sessions)) {
-      if (!v || typeof v !== "object") continue;
-      piSessions[k] = {
-        ...v,
-        preserveExistingConfiguration:
-          piMeta?.dispatchPolicy?.preserveExistingConfiguration ?? true,
-        preserveProjectRetryAndCompactionSettings:
-          piMeta?.dispatchPolicy?.preserveProjectRetryAndCompactionSettings ?? true,
-        maxConcurrentCalls: piMeta?.dispatchPolicy?.maxConcurrentCallsPerModel ?? 1,
-      };
-    }
-  }
+  const piSessions = sanitizePiPinnedSessions(piMeta?.sessions);
 
   const agySessions = {};
   if (agyMeta?.sessions && typeof agyMeta.sessions === "object") {
@@ -111,11 +128,7 @@ function mergeLegacySessionFiles(projectRoot) {
     protocolEpoch: null,
     authority: piMeta?.authority || agyMeta?.authority || "",
     channelPreferences: {
-      gemini:
-        piMeta?.selectionPolicy === "pi_first_antigravity_when_pi_unavailable" ||
-        agyMeta?.routing?.gemini?.toLowerCase().includes("pi")
-          ? ["pi_pinned", "antigravity_pinned"]
-          : ["pi_pinned", "antigravity_pinned"],
+      gemini: ["antigravity_pinned"],
       gpt: ["codex"],
       openWeight: ["pi_task_explicit"],
       webPro: ["chatgpt_web_project"],
@@ -144,28 +157,31 @@ export function loadCollaboratorPolicy(projectRoot, { fallbackToLegacy = true } 
   const regPath = collaboratorsRegistryPath(root);
   const direct = readCollaborators(regPath);
   if (direct) {
+    const mergedAliases = {
+      ...defaultAliasMap(),
+      ...(direct.modelAliases || {}),
+    };
     return {
       schemaVersion: 1,
       source: "collaborators.json",
       path: regPath,
       ...direct,
       channelPreferences: {
-        gemini: ["pi_pinned", "antigravity_pinned"],
+        gemini: ["antigravity_pinned"],
         gpt: ["codex"],
         openWeight: ["pi_task_explicit"],
         webPro: ["chatgpt_web_project"],
         ...(direct.channelPreferences || {}),
+        gemini: sanitizeGeminiChannelPrefs(direct.channelPreferences?.gemini),
       },
-      modelAliases: {
-        ...defaultAliasMap(),
-        ...(direct.modelAliases || {}),
-      },
-      explicitPiRoutes: Array.isArray(direct.explicitPiRoutes) ? direct.explicitPiRoutes : [],
+      modelAliases: mergedAliases,
+      explicitPiRoutes: sanitizeExplicitPiRoutes(direct.explicitPiRoutes, mergedAliases),
       pinnedSessions: {
         pi: {},
         antigravity: {},
         webPro: {},
         ...(direct.pinnedSessions || {}),
+        pi: sanitizePiPinnedSessions(direct.pinnedSessions?.pi, mergedAliases),
       },
       subagentLifecyclePolicy: {
         retireAfterTaskHandback: {},
@@ -195,23 +211,25 @@ export function saveCollaboratorPolicy(projectRoot, payload) {
     coordinatorSessionId: payload?.coordinatorSessionId || null,
     authority: payload?.authority || "",
     channelPreferences: {
-      gemini: ["pi_pinned", "antigravity_pinned"],
+      gemini: ["antigravity_pinned"],
       gpt: ["codex"],
       openWeight: ["pi_task_explicit"],
       webPro: ["chatgpt_web_project"],
       ...(payload?.channelPreferences || {}),
+      gemini: sanitizeGeminiChannelPrefs(payload?.channelPreferences?.gemini),
     },
     modelAliases: {
       ...defaultAliasMap(),
       ...(payload?.modelAliases || {}),
     },
-    explicitPiRoutes: Array.isArray(payload?.explicitPiRoutes) ? payload.explicitPiRoutes : [],
+    explicitPiRoutes: sanitizeExplicitPiRoutes(payload?.explicitPiRoutes, payload?.modelAliases),
     ...(modelCatalog === undefined ? {} : { modelCatalog }),
     pinnedSessions: {
       pi: {},
       antigravity: {},
       webPro: {},
       ...(payload?.pinnedSessions || {}),
+      pi: sanitizePiPinnedSessions(payload?.pinnedSessions?.pi, payload?.modelAliases),
     },
     subagentLifecyclePolicy: {
       retireAfterTaskHandback: {},
@@ -261,8 +279,8 @@ export function buildCollaborationRecoveryDigest({
   const epoch = reg?.protocolEpoch || "unspecified";
   const ctrlVer = ctrl?.controlVersion || "unset";
   const geminiPref = Array.isArray(reg?.channelPreferences?.gemini)
-    ? reg.channelPreferences.gemini.join(" -> ")
-    : "pi_pinned -> antigravity_pinned";
+    ? sanitizeGeminiChannelPrefs(reg.channelPreferences.gemini).join(" -> ")
+    : "antigravity_pinned";
 
   const specialItems = [];
   const agySessions = reg?.pinnedSessions?.antigravity || {};
@@ -296,7 +314,7 @@ export function buildCollaborationRecoveryDigest({
 
   const lines = [
     `[Collaboration Recovery] policy=${collabVer} | epoch=${epoch} | control=${ctrlVer}`,
-    `Collaborators: WebPro(project) | Gemini Carbon/Argon(${geminiPref}) | Codex(Astra, 6.1-Sol, gpt-6-luna low via default|explorer; agent_type=Luna=effort_judge_only) | PI(magpie auto/kimi-k3.1-pro, auto/deepseek-v4.1-flash; no dyschop)`,
+    `Collaborators: WebPro(project) | Gemini Carbon/Argon/Neon(${geminiPref}; PI Gemini disabled) | Codex(Astra, 6.2-Sol, gpt-6-luna low via default|explorer; agent_type=Luna=effort_judge_only) | PI(magpie auto/kimi-k3.1-pro, auto/deepseek-v4.1-flash only; no Gemini, no dyschop)`,
     ...(specialItems.length > 0 ? [`Special/Retiring: ${specialItems.join("; ")}`] : []),
     `In-flight tasks (${inFlight.length}): ${inFlightStr}`,
     `Next dispatch: call bridge_plan_dispatch(objective, workload, ...) before delegating; fork_turns="none" requires complete materials, controls & boundaries.`,
@@ -307,7 +325,7 @@ export function buildCollaborationRecoveryDigest({
     protocolEpoch: epoch,
     controlVersion: ctrlVer,
     coordinatorSessionId: reg?.coordinatorSessionId || null,
-    geminiChannelOrder: reg?.channelPreferences?.gemini || ["pi_pinned", "antigravity_pinned"],
+    geminiChannelOrder: sanitizeGeminiChannelPrefs(reg?.channelPreferences?.gemini),
     pinnedSessions: reg?.pinnedSessions || {},
     retiringSubagents: retiring,
     inFlightTasks: inFlight,

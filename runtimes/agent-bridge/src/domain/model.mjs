@@ -147,16 +147,10 @@ export const BUILTIN_MODEL_EQUIVALENCE_GROUPS = Object.freeze([
   Object.freeze([
     "gemini-4-carbon",
     "gemini-pro-orchestrator",
-    "google-vertex/gemini-4-carbon",
-    "auto/gemini-4-carbon",
-    "magpie/gemini-4-carbon",
   ]),
   Object.freeze([
     "gemini-4-argon",
     "gemini-pro-orchestrator-argon",
-    "google-vertex/gemini-4-argon",
-    "auto/gemini-4-argon",
-    "magpie/gemini-4-argon",
   ]),
   Object.freeze([
     "kimi-3.1-pro",
@@ -225,6 +219,27 @@ export function areModelsEquivalent(a, b, customAliases = null) {
   if (!na || !nb) return false;
   if (na === nb) return true;
   return canonicalModelIdentity(na, customAliases) === canonicalModelIdentity(nb, customAliases);
+}
+
+/**
+ * Returns true if the given model or provider belongs to the Gemini / Google family
+ * (whose `target="pi"` / `pi_exec` / `pi_pinned` / `google-vertex` channel is disabled machine-wide).
+ */
+export function isGeminiModelOrProvider(model = null, provider = null, customAliases = null) {
+  const raw = `${model || ""} ${provider || ""}`;
+  if (/(?:^|[^a-z0-9])(?:gemini|carbon|argon|neon|hydrogen)(?:$|[^a-z0-9])/i.test(raw)) {
+    return true;
+  }
+  if (/^google(?:-vertex|-antigravity|-gemini-cli|-genai)?$/i.test(String(provider || "").trim())) {
+    return true;
+  }
+  if (model) {
+    const canon = canonicalModelIdentity(model, customAliases);
+    if (/(?:^|[^a-z0-9])(?:gemini|carbon|argon|neon|hydrogen)(?:$|[^a-z0-9])/i.test(canon)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

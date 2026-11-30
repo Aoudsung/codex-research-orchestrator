@@ -299,9 +299,22 @@ db.db.close();
   assert.ok(overview.recentMessages.every(m => m.content === undefined));
 
   // Fake executable fixtures exercise real adapter processes without a provider.
+  const writeExecutableNodeFixture = (targetPath, jsBody) => {
+    const scriptPath = `${targetPath}.mjs`;
+    fs.writeFileSync(scriptPath, jsBody, 'utf8');
+    const shQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+    fs.writeFileSync(
+      targetPath,
+      `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(scriptPath)} "$@"\n`,
+      'utf8'
+    );
+    fs.chmodSync(targetPath, 0o755);
+  };
   const mock = path.join(tmp, 'synthetic-provider');
-  fs.writeFileSync(mock, `#!${process.execPath}\nconst args = process.argv.slice(2);\nconst m = args.includes('--model') ? args[args.indexOf('--model') + 1] : args.includes('-m') ? args[args.indexOf('-m') + 1] : null;\nconst p = args.includes('-p') ? args[args.indexOf('-p') + 1] : '';\nconst output = { type: 'init', model: p.includes('WRONG') ? 'wrong-model' : m, session_id: 'mock-session', conversation_id: 'mock-session', result: 'Synthetic response' };\nconsole.log(JSON.stringify(output));\nprocess.stdin.resume();\n`);
-  fs.chmodSync(mock, 0o755);
+  writeExecutableNodeFixture(
+    mock,
+    `const args = process.argv.slice(2);\nconst m = args.includes('--model') ? args[args.indexOf('--model') + 1] : args.includes('-m') ? args[args.indexOf('-m') + 1] : null;\nconst p = args.includes('-p') ? args[args.indexOf('-p') + 1] : '';\nconst output = { type: 'init', model: p.includes('WRONG') ? 'wrong-model' : m, session_id: 'mock-session', conversation_id: 'mock-session', result: 'Synthetic response' };\nconsole.log(JSON.stringify(output));\nprocess.stdin.resume();\n`
+  );
   const mockCodex = new Client('codex', { CODEX_BIN: mock });
   const mockClaude = new Client('claude-code', { CLAUDE_BIN: mock });
   const mockAgy = new Client('antigravity', { AGY_BIN: mock });
@@ -330,7 +343,7 @@ db.db.close();
   assert.equal(wrong.ok, false);
   // Match the envelopes observed in current real clients, including RC0 tool denials.
   const nativeMock = path.join(tmp, 'native-envelope-provider');
-  fs.writeFileSync(nativeMock, `#!${process.execPath}
+  writeExecutableNodeFixture(nativeMock, `
 const args=process.argv.slice(2); let input='';
 process.stdin.on('data', chunk => input+=chunk);
 process.stdin.on('end', () => {
@@ -343,7 +356,6 @@ process.stdin.on('end', () => {
   } else console.log(JSON.stringify({session_id:'native-session',is_error:false,result:'Native response',modelUsage:{[model]:{canonicalModel:model}},permission_denials:denied?[{tool_name:'test-tool'}]:[]}));
 });
 `);
-  fs.chmodSync(nativeMock, 0o755);
   const nativeAgy = new Client('antigravity', { AGY_BIN: nativeMock });
   const nativeClaude = new Client('claude-code', { CLAUDE_BIN: nativeMock });
   for (const [client, tool] of [[nativeAgy, 'antigravity_exec'], [nativeClaude, 'claude_exec']]) {
@@ -375,14 +387,13 @@ process.stdin.on('end', () => {
   const extraReadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-extra-read-'));
   try {
     const agyArgsInspector = path.join(tmp, 'agy-args-inspector');
-    fs.writeFileSync(agyArgsInspector, `#!${process.execPath}
+    writeExecutableNodeFixture(agyArgsInspector, `
 const args = process.argv.slice(2);
 const modelIdx = args.indexOf('--model');
 const model = modelIdx >= 0 ? args[modelIdx + 1] : null;
 console.log(JSON.stringify({ event: 'init', conversation_id: 'agy-args-session', init: { model } }));
 console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-args-session', status: 'SUCCESS', response: JSON.stringify(args) } }));
 `);
-    fs.chmodSync(agyArgsInspector, 0o755);
     const argsClient = new Client('antigravity', { AGY_BIN: agyArgsInspector });
     const argsRes = await argsClient.call('antigravity_exec', {
       prompt: 'Inspect headless flags',

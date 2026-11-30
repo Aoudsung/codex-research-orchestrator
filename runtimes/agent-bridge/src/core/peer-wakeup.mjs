@@ -1,5 +1,10 @@
 import { parseJsonLines, resolveBinary, runCommand } from "./process-runner.mjs";
-import { buildAgySessionSettings, normalizeModelId, verifyModelMatch } from "./preflight.mjs";
+import {
+  buildAgyCliArgs,
+  buildClaudeCliArgs,
+  normalizeModelId,
+  verifyModelMatch,
+} from "./preflight.mjs";
 
 const peers = {
   "claude-code": { binary: "claude", env: "CLAUDE_BIN" },
@@ -13,7 +18,15 @@ const nonempty = (value) => typeof value === "string" && value.trim().length > 0
 const hasDenials = (value) => Array.isArray(value) ? value.length > 0 : Boolean(value);
 
 /** Resume an explicitly selected peer session and require its own successful result receipt. */
-export async function deliverViaPeerCli({ agent, targetSessionId, prompt, cwd, model, effort } = {}) {
+export async function deliverViaPeerCli({
+  agent,
+  targetSessionId,
+  prompt,
+  cwd,
+  model,
+  effort,
+  prefixContract = null,
+} = {}) {
   const peer = Object.hasOwn(peers, agent) ? peers[agent] : null;
   if (!peer || !nonempty(targetSessionId) || !nonempty(prompt)) {
     return failure("INVALID_REQUEST", "A supported peer, targetSessionId, and nonempty prompt are required.");
@@ -25,27 +38,34 @@ export async function deliverViaPeerCli({ agent, targetSessionId, prompt, cwd, m
   if (!command) return failure("CLI_UNAVAILABLE", `${peer.env} must name an executable peer CLI.`);
 
   const claude = agent === "claude-code";
+  const effectiveCwd = cwd || prefixContract?.cwd || process.cwd();
+  const effectiveModel = model ?? prefixContract?.model ?? null;
+  const effectiveEffort = effort ?? prefixContract?.effort ?? null;
+
   const args = claude
-    ? ["-p", "--resume", targetSessionId, "--output-format", "json"]
-    : [
-        "--conversation",
-        targetSessionId,
-        "--output-format",
-        "stream-json",
-        "--sandbox",
-        "--settings",
-        JSON.stringify(
-          buildAgySessionSettings({
-            cwd: cwd || process.cwd(),
-            deliveryMode: "mcp_structured_patch",
-          })
-        ),
-      ];
-  if (model != null) args.push("--model", model);
-  if (effort != null) args.push("--effort", effort);
-  if (!claude) args.push("-p", prompt);
+    ? buildClaudeCliArgs(
+        {
+          ...(prefixContract || {}),
+          model: effectiveModel,
+          effort: effectiveEffort,
+        },
+        { resumeSessionId: targetSessionId }
+      )
+    : buildAgyCliArgs({
+        prompt,
+        model: effectiveModel,
+        conversationId: targetSessionId,
+        effort: effectiveEffort,
+        sandbox: prefixContract?.sandbox !== false,
+        cwd: effectiveCwd,
+        deliveryMode: prefixContract?.deliveryMode || "mcp_structured_patch",
+        readRoots: prefixContract?.readRoots || [],
+        writeRoots: prefixContract?.writeRoots || [],
+        forbiddenOperations: prefixContract?.forbiddenOperations || [],
+      });
+
   const run = await runCommand({
-    command, args, cwd, stdinText: claude ? prompt : undefined,
+    command, args, cwd: effectiveCwd, stdinText: claude ? prompt : undefined,
     timeoutMs: 120_000, env: { BRIDGE_WAKEUP_TURN: "1" },
   });
   const processEvidence = { exitCode: run.exitCode, timedOut: run.timedOut, durationMs: run.durationMs };

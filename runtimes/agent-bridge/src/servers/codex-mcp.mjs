@@ -6,19 +6,23 @@ import crypto from "node:crypto";
 import process from "node:process";
 import { McpStdioServer } from "../core/mcp-server.mjs";
 import { BridgeDatabase } from "../core/bridge-db.mjs";
-import { registerBridgeTools } from "../core/bridge-tools.mjs";
+import { registerBridgeTools, READ_ONLY_ANNOTATIONS } from "../core/bridge-tools.mjs";
 import {
   resolveBinary,
   runCommand,
-  parseJsonLines,
 } from "../core/process-runner.mjs";
 import {
+  buildCodexExecCliArgs,
   verifyModelMatch,
   classifyExecutionError,
   checkExecutionReadiness,
   captureWorkRunExecution,
   nativeWorkRunCompletion,
 } from "../core/preflight.mjs";
+import {
+  launchDetachedCliExecution,
+  parseCodexOutput,
+} from "../core/async-cli-worker.mjs";
 
 const server = new McpStdioServer({
   name: "codex-mcp",
@@ -34,74 +38,14 @@ server.executionAdmission = {
 };
 const defaultCaller = process.env.MCP_CALLER_AGENT || "antigravity";
 
-/**
- * Extract session/thread ID, actual model, and final assistant text from `codex exec --json` output.
- */
-function parseCodexOutput(stdout, lastMessageFile) {
-  let lastMessage = "";
-  if (lastMessageFile && fs.existsSync(lastMessageFile)) {
-    try {
-      lastMessage = fs.readFileSync(lastMessageFile, "utf8").trim();
-    } catch {
-      // ignore
-    }
-  }
-
-  const { events, rawLines } = parseJsonLines(stdout);
-  let sessionId = null;
-  let actualModel = null;
-  let modelVerifiedBy = null;
-  const agentMessages = [];
-
-  for (const ev of events) {
-    if (ev.thread_id && !sessionId) {
-      sessionId = ev.thread_id;
-    }
-    if (ev.session_id && !sessionId) {
-      sessionId = ev.session_id;
-    }
-    if (ev.type === "thread.started" && ev.thread_id) {
-      sessionId = ev.thread_id;
-    }
-    if (!actualModel && (ev.model || ev.model_id || ev.modelId)) {
-      actualModel = ev.model || ev.model_id || ev.modelId;
-      modelVerifiedBy = "runtime_init_metadata";
-    }
-    if (
-      ev.type === "item.completed" &&
-      ev.item &&
-      (ev.item.type === "agent_message" || ev.item.type === "message")
-    ) {
-      if (typeof ev.item.text === "string") {
-        agentMessages.push(ev.item.text);
-      } else if (Array.isArray(ev.item.content)) {
-        for (const c of ev.item.content) {
-          if (c.text) agentMessages.push(c.text);
-        }
-      }
-    }
-    if (ev.type === "message" && typeof ev.content === "string") {
-      agentMessages.push(ev.content);
-    }
-  }
-
-  if (!lastMessage) {
-    if (agentMessages.length > 0) {
-      lastMessage = agentMessages[agentMessages.length - 1];
-    } else if (rawLines.length > 0) {
-      lastMessage = rawLines.join("\n");
-    } else {
-      lastMessage = stdout;
-    }
-  }
-
-  return {
-    sessionId,
-    actualModel,
-    modelVerifiedBy,
-    response: lastMessage,
-    eventCount: events.length,
-  };
+function isBlindIsolatedTask(taskRecord, execution = null) {
+  if (execution?.independentPacket) return true;
+  if (!taskRecord) return false;
+  return (
+    taskRecord.metadata?.isolationProfile === "blind" ||
+    ["blind_review", "blind_analysis"].includes(taskRecord.metadata?.taskKind) ||
+    Boolean(taskRecord.metadata?.workRunBinding?.independent)
+  );
 }
 
 // =============================================================================
@@ -123,6 +67,22 @@ server.registerTool(
         taskId: {
           type: "string",
           description: "Optional existing task ID to bind/continue without creating a duplicate task.",
+        },
+        sessionId: {
+          type: "string",
+          description: "Optional existing Codex session/thread UUID to resume for prompt-cache reuse.",
+        },
+        reuseWarmSession: {
+          type: "boolean",
+          description: "Reuse an idle warm Codex session in the same cwd/model within the 5-minute cache TTL (blocked on blind tasks).",
+        },
+        waitForCompletion: {
+          type: "boolean",
+          description: "If false, launch detached async execution and return immediately to preserve caller prompt cache (default: true).",
+        },
+        remoteUrl: {
+          type: "string",
+          description: "Optional persistent Codex app-server URL (`--remote <ADDR>`).",
         },
         cwd: {
           type: "string",
@@ -215,11 +175,76 @@ server.registerTool(
       };
     }
 
+    if (args.reuseWarmSession && isBlindIsolatedTask(original || taskRecord, execution)) {
+      throw new Error("Warm session reuse is prohibited on blind-isolated or independent tasks.");
+    }
+
+    const attemptId = `attempt-${crypto.randomUUID().slice(0, 12)}`;
+    const warmHit =
+      !args.sessionId && !taskRecord.bound_conversation_id && args.reuseWarmSession
+        ? bridgeDb.findWarmReusableSession({
+            agent: "codex",
+            cwd,
+            model: effectiveModel,
+            excludeTaskId: taskRecord.id,
+            reserveForTaskId: taskRecord.id,
+            attemptId,
+            customAliases,
+          })
+        : null;
+    const resumeSessionId =
+      args.sessionId || taskRecord.bound_conversation_id || warmHit?.sessionId || null;
+    const existingPrefix = resumeSessionId
+      ? bridgeDb.resolveSessionPrefixContract({
+          taskId: taskRecord.id,
+          agent: "codex",
+          sessionId: resumeSessionId,
+        }) || warmHit?.prefixContract || null
+      : null;
+
+    const effectiveSandbox =
+      readiness.deliveryMode !== "direct"
+        ? "read-only"
+        : args.sandbox || existingPrefix?.sandbox || "workspace-write";
+    const effectiveEffort = args.effort ?? existingPrefix?.effort ?? null;
+    const effectiveConfigOverrides =
+      Array.isArray(args.configOverrides)
+        ? args.configOverrides
+        : Array.isArray(existingPrefix?.configOverrides)
+          ? existingPrefix.configOverrides
+          : [];
+    const effectiveSkipGit =
+      args.skipGitRepoCheck !== undefined
+        ? args.skipGitRepoCheck
+        : existingPrefix?.skipGitRepoCheck ?? true;
+    const effectiveRemoteUrl =
+      args.remoteUrl ||
+      existingPrefix?.remoteUrl ||
+      (process.env.BRIDGE_CODEX_APP_SERVER_URL &&
+      /^wss?:\/\//.test(process.env.BRIDGE_CODEX_APP_SERVER_URL)
+        ? process.env.BRIDGE_CODEX_APP_SERVER_URL
+        : null);
+
+    const prefixContract = {
+      model: effectiveModel,
+      sandbox: effectiveSandbox,
+      effort: effectiveEffort,
+      configOverrides: effectiveConfigOverrides,
+      skipGitRepoCheck: effectiveSkipGit !== false,
+      remoteUrl: effectiveRemoteUrl,
+    };
+
     bridgeDb.claimTask({
       taskId: taskRecord.id,
       agent: "codex",
-      conversationId: taskRecord.bound_conversation_id,
+      conversationId: resumeSessionId,
       model: effectiveModel,
+    });
+    bridgeDb.recordSessionPrefixContract({
+      taskId: taskRecord.id,
+      agent: "codex",
+      sessionId: resumeSessionId,
+      contract: prefixContract,
     });
 
     const tmpLastMsgFile = path.join(
@@ -227,40 +252,53 @@ server.registerTool(
       `codex-last-msg-${crypto.randomUUID()}.txt`
     );
 
-    const cliArgs = taskRecord.bound_conversation_id
-      ? ["exec", "resume", "--json", "-o", tmpLastMsgFile]
-      : ["exec", "--json", "-o", tmpLastMsgFile];
+    const cliArgs = buildCodexExecCliArgs({
+      isResume: Boolean(resumeSessionId),
+      sessionId: resumeSessionId,
+      tmpLastMsgFile,
+      cwd: args.cwd ? cwd : null,
+      model: effectiveModel,
+      sandbox: effectiveSandbox,
+      approveForMe: Boolean(args.approveForMe),
+      ephemeral: Boolean(args.ephemeral),
+      skipGitRepoCheck: effectiveSkipGit,
+      images: args.images || [],
+      effort: effectiveEffort,
+      configOverrides: effectiveConfigOverrides,
+      remoteUrl: effectiveRemoteUrl,
+    });
 
-    if (args.cwd) {
-      cliArgs.push("-C", args.cwd);
-    }
-    if (effectiveModel) {
-      cliArgs.push("-m", effectiveModel);
-    }
-    cliArgs.push("-s", readiness.deliveryMode !== "direct" ? "read-only" : args.sandbox || "workspace-write");
-    if (args.approveForMe) {
-      cliArgs.push("--approve-for-me");
-    }
-    if (args.ephemeral) {
-      cliArgs.push("--ephemeral");
-    }
-    if (args.skipGitRepoCheck !== false) {
-      cliArgs.push("--skip-git-repo-check");
-    }
-    if (Array.isArray(args.images)) {
-      for (const img of args.images) {
-        cliArgs.push("-i", img);
-      }
-    }
-    if (args.effort) cliArgs.push("-c", `model_reasoning_effort=${JSON.stringify(args.effort)}`);
-    if (Array.isArray(args.configOverrides)) {
-      for (const cfg of args.configOverrides) {
-        cliArgs.push("-c", cfg);
-      }
-    }
+    const cacheReuse = {
+      resumed: Boolean(resumeSessionId),
+      reusedWarmSession: Boolean(warmHit?.sessionId),
+      sessionId: resumeSessionId,
+      ...(warmHit ? { idleMs: warmHit.ageMs } : {}),
+    };
 
-    if (taskRecord.bound_conversation_id) cliArgs.push(taskRecord.bound_conversation_id);
-    cliArgs.push("-");
+    if (args.waitForCompletion === false && !execution) {
+      return launchDetachedCliExecution({
+        dbPath: bridgeDb.dbPath,
+        agent: "codex",
+        callerAgent: defaultCaller,
+        taskId: taskRecord.id,
+        attemptId,
+        command: codexBin,
+        cliArgs,
+        cwd,
+        stdinText: args.prompt,
+        prompt: args.prompt,
+        timeoutMs: args.timeoutMs || 300_000,
+        tmpLastMsgFile,
+        resumeSessionId,
+        requiredModel,
+        effectiveModel,
+        customAliases,
+        completeTaskOnExit: Boolean(args.completeTaskOnExit),
+        prefixContract,
+        binding: taskRecord.binding,
+        cacheReuse,
+      });
+    }
 
     try {
       const execResult = await runCommand({
@@ -273,6 +311,7 @@ server.registerTool(
 
       const parsed = parseCodexOutput(execResult.stdout, tmpLastMsgFile);
       const reportedModel = parsed.actualModel || null;
+      const effectiveSessionId = parsed.sessionId || resumeSessionId;
 
       if (execResult.ok) {
         if (requiredModel && parsed.actualModel) {
@@ -290,7 +329,7 @@ server.registerTool(
               errorCode: modelCheck.code,
               error: modelCheck.error,
               taskId: taskRecord.id,
-              sessionId: parsed.sessionId,
+              sessionId: effectiveSessionId,
             };
           }
         }
@@ -298,9 +337,15 @@ server.registerTool(
         bridgeDb.verifyAndBindTask({
           taskId: taskRecord.id,
           actualModel: reportedModel,
-          conversationId: parsed.sessionId,
+          conversationId: effectiveSessionId,
           modelSource: parsed.modelVerifiedBy || "cli_flag",
           strictModel: false,
+        });
+        bridgeDb.recordSessionPrefixContract({
+          taskId: taskRecord.id,
+          agent: "codex",
+          sessionId: effectiveSessionId,
+          contract: prefixContract,
         });
 
         const shouldComplete =
@@ -313,9 +358,9 @@ server.registerTool(
               taskId: taskRecord.id,
               status: "completed",
               result: parsed.response,
-              sessionId: parsed.sessionId,
+              sessionId: effectiveSessionId,
               model: reportedModel,
-              ...nativeWorkRunCompletion(execution, "codex", parsed.sessionId, args.evidenceRefs),
+              ...nativeWorkRunCompletion(execution, "codex", effectiveSessionId, args.evidenceRefs),
             })
           : bridgeDb.updateTaskPhase({
               taskId: taskRecord.id,
@@ -325,8 +370,8 @@ server.registerTool(
 
         bridgeDb.recordSession({
           agent: "codex",
-          externalSessionId: parsed.sessionId,
-          model: reportedModel,
+          externalSessionId: effectiveSessionId,
+          model: reportedModel || effectiveModel || null,
           cwd,
           lastPrompt: args.prompt,
           lastResponse: parsed.response,
@@ -335,7 +380,7 @@ server.registerTool(
         return {
           ok: true,
           agent: "codex",
-          sessionId: parsed.sessionId,
+          sessionId: effectiveSessionId,
           taskId: taskRecord.id,
           binding: finalTask.binding,
           ...(execution && shouldComplete ? { workRunReceipt: finalTask } : {}),
@@ -344,6 +389,8 @@ server.registerTool(
             phaseLabel: finalTask.phase_label,
           },
           response: parsed.response,
+          ...(parsed.cacheUsage ? { usage: parsed.cacheUsage } : {}),
+          cacheReuse: { ...cacheReuse, sessionId: effectiveSessionId },
           exitCode: execResult.exitCode,
           timedOut: execResult.timedOut,
           durationMs: execResult.durationMs,
@@ -381,6 +428,7 @@ server.registerTool(
         };
       }
     } finally {
+      bridgeDb.clearTaskInFlightSession({ taskId: taskRecord.id, attemptId });
       try {
         if (fs.existsSync(tmpLastMsgFile)) fs.unlinkSync(tmpLastMsgFile);
       } catch {
@@ -422,6 +470,25 @@ server.registerTool(
           type: "string",
           description: "Optional model override.",
         },
+        sandbox: {
+          type: "string",
+          enum: ["read-only", "workspace-write", "danger-full-access"],
+          description: "Optional sandbox policy (`-c sandbox_mode=...`); defaults to the session's initial sandbox.",
+        },
+        effort: {
+          type: "string",
+          enum: ["low", "medium", "high", "xhigh", "max"],
+          description: "Optional reasoning effort; defaults to the session's initial effort.",
+        },
+        configOverrides: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional `-c key=value` overrides; defaults to the session's initial overrides.",
+        },
+        remoteUrl: {
+          type: "string",
+          description: "Optional persistent Codex app-server URL (`--remote <ADDR>`).",
+        },
         skipGitRepoCheck: {
           type: "boolean",
           description: "Allow running outside a Git repository (default: true).",
@@ -447,23 +514,9 @@ server.registerTool(
       bridgeDb.createTask({ taskId: args.taskId, assignedTo: "codex", requiredModel: args.model, cwd: args.cwd });
       if (!boundTask.bound_conversation_id || (args.sessionId && args.sessionId !== boundTask.bound_conversation_id)) throw new Error("Resume session binding mismatch or missing identity");
     }
-    args = { ...args, model: args.model || boundTask?.required_model || null };
     const cwd = args.cwd || boundTask?.cwd || process.cwd();
     const readiness = checkExecutionReadiness(boundTask, "codex-cli", cwd);
     if (!readiness.ok) return readiness;
-    const tmpLastMsgFile = path.join(
-      os.tmpdir(),
-      `codex-resume-msg-${crypto.randomUUID()}.txt`
-    );
-
-    const cliArgs = ["exec", "resume", "--json", "-o", tmpLastMsgFile];
-    if (readiness.deliveryMode !== "direct") cliArgs.push("-c", 'sandbox_mode="read-only"');
-    if (args.model) {
-      cliArgs.push("-m", args.model);
-    }
-    if (args.skipGitRepoCheck !== false) {
-      cliArgs.push("--skip-git-repo-check");
-    }
 
     const targetSessionId =
       args.sessionId ||
@@ -473,12 +526,53 @@ server.registerTool(
       bridgeDb.getLatestSession("codex")?.external_session_id ||
       null;
 
-    if (targetSessionId) {
-      cliArgs.push(targetSessionId);
-    } else {
-      cliArgs.push("--last");
-    }
-    cliArgs.push("-");
+    const existingPrefix = bridgeDb.resolveSessionPrefixContract({
+      taskId: args.taskId || null,
+      agent: "codex",
+      sessionId: targetSessionId,
+    });
+    const effectiveModel =
+      args.model || boundTask?.required_model || existingPrefix?.model || null;
+    const effectiveSandbox =
+      readiness.deliveryMode !== "direct"
+        ? "read-only"
+        : args.sandbox || existingPrefix?.sandbox || null;
+    const effectiveEffort = args.effort ?? existingPrefix?.effort ?? null;
+    const effectiveConfigOverrides =
+      Array.isArray(args.configOverrides)
+        ? args.configOverrides
+        : Array.isArray(existingPrefix?.configOverrides)
+          ? existingPrefix.configOverrides
+          : [];
+    const effectiveRemoteUrl =
+      args.remoteUrl ||
+      existingPrefix?.remoteUrl ||
+      (process.env.BRIDGE_CODEX_APP_SERVER_URL &&
+      /^wss?:\/\//.test(process.env.BRIDGE_CODEX_APP_SERVER_URL)
+        ? process.env.BRIDGE_CODEX_APP_SERVER_URL
+        : null);
+    const effectiveSkipGit =
+      args.skipGitRepoCheck !== undefined
+        ? args.skipGitRepoCheck
+        : existingPrefix?.skipGitRepoCheck ?? true;
+
+    const tmpLastMsgFile = path.join(
+      os.tmpdir(),
+      `codex-resume-msg-${crypto.randomUUID()}.txt`
+    );
+
+    const cliArgs = buildCodexExecCliArgs({
+      isResume: true,
+      sessionId: targetSessionId,
+      useLast: !targetSessionId,
+      tmpLastMsgFile,
+      model: effectiveModel,
+      sandbox: effectiveSandbox,
+      effort: effectiveEffort,
+      configOverrides: effectiveConfigOverrides,
+      remoteUrl: effectiveRemoteUrl,
+      skipGitRepoCheck: effectiveSkipGit,
+    });
 
     try {
       const execResult = await runCommand({
@@ -494,6 +588,19 @@ server.registerTool(
 
       if (execResult.ok && boundTask) bridgeDb.verifyAndBindTask({ taskId: args.taskId, actualModel: parsed.actualModel, conversationId: parsed.sessionId, modelSource: parsed.modelVerifiedBy || "runtime_missing", strictModel: false });
       if (execResult.ok) {
+        bridgeDb.recordSessionPrefixContract({
+          taskId: args.taskId || null,
+          agent: "codex",
+          sessionId: effectiveSessionId,
+          contract: {
+            model: effectiveModel,
+            sandbox: effectiveSandbox,
+            effort: effectiveEffort,
+            configOverrides: effectiveConfigOverrides,
+            skipGitRepoCheck: effectiveSkipGit !== false,
+            remoteUrl: effectiveRemoteUrl,
+          },
+        });
         bridgeDb.recordSession({
           agent: "codex",
           externalSessionId: effectiveSessionId,
@@ -510,6 +617,7 @@ server.registerTool(
         sessionId: effectiveSessionId,
         actualModel: parsed.actualModel || null,
         response: parsed.response,
+        ...(parsed.cacheUsage ? { usage: parsed.cacheUsage } : {}),
         exitCode: execResult.exitCode,
         durationMs: execResult.durationMs,
         stderr: execResult.stderr || undefined,
@@ -719,6 +827,7 @@ server.registerTool(
     name: "codex_status",
     description:
       "Check Codex CLI availability, version, binary path, current cursor seq, and recent Codex sessions/tasks in the shared bridge.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       additionalProperties: false,

@@ -2,15 +2,20 @@
 import process from "node:process";
 import { McpStdioServer } from "../core/mcp-server.mjs";
 import { BridgeDatabase } from "../core/bridge-db.mjs";
-import { registerBridgeTools } from "../core/bridge-tools.mjs";
+import { registerBridgeTools, READ_ONLY_ANNOTATIONS } from "../core/bridge-tools.mjs";
 import { resolveBinary, runCommand } from "../core/process-runner.mjs";
 import {
+  buildClaudeCliArgs,
   verifyModelMatch,
   classifyExecutionError,
   checkExecutionReadiness,
   captureWorkRunExecution,
   nativeWorkRunCompletion,
 } from "../core/preflight.mjs";
+import {
+  launchDetachedCliExecution,
+  parseClaudeJsonOutput,
+} from "../core/async-cli-worker.mjs";
 
 const server = new McpStdioServer({
   name: "claude-code-mcp",
@@ -26,104 +31,14 @@ server.executionAdmission = {
 };
 const defaultCaller = process.env.MCP_CALLER_AGENT || "antigravity";
 
-/**
- * Parse output from `claude -p --output-format json`.
- */
-function parseClaudeJsonOutput(stdout) {
-  const trimmed = (stdout || "").trim();
-  if (!trimmed) {
-    return { sessionId: null, actualModel: null, response: "", raw: null };
-  }
-
-  const extractFromObj = (obj) => {
-    const usage = Object.entries(obj.modelUsage || {});
-    const usageModel = usage.length === 1 ? (usage[0][1].canonicalModel || usage[0][0]) : null;
-    return {
-      sessionId: obj.session_id || obj.sessionId || null,
-      actualModel: obj.model || obj.model_id || obj.modelId || usageModel,
-      response:
-        typeof obj.result === "string"
-          ? obj.result
-          : typeof obj.content === "string"
-            ? obj.content
-            : JSON.stringify(obj),
-      costUsd: obj.total_cost_usd ?? obj.cost_usd ?? null,
-      isError: Boolean(obj.is_error || obj.permission_denials?.length),
-      permissionDenials: obj.permission_denials || [],
-      raw: obj,
-    };
-  };
-
-  try {
-    const obj = JSON.parse(trimmed);
-    return extractFromObj(obj);
-  } catch {
-    const lines = trimmed.split(/\r?\n/).reverse();
-    for (const line of lines) {
-      const l = line.trim();
-      if (l.startsWith("{") && l.endsWith("}")) {
-        try {
-          const obj = JSON.parse(l);
-          return extractFromObj(obj);
-        } catch {
-          // continue
-        }
-      }
-    }
-  }
-
-  return {
-    sessionId: null,
-    actualModel: null,
-    response: trimmed,
-    raw: null,
-  };
-}
-
-/**
- * Build CLI arguments for `claude -p`.
- */
-function buildClaudeCliArgs(
-  args,
-  { resumeSessionId = null, continueLatest = false } = {}
-) {
-  const cliArgs = ["-p", "--output-format", "json"];
-
-  if (resumeSessionId) {
-    cliArgs.push("--resume", resumeSessionId);
-  } else if (continueLatest) {
-    cliArgs.push("--continue");
-  }
-
-  if (args.model) {
-    cliArgs.push("--model", args.model);
-  }
-  if (args.effort) cliArgs.push("--effort", args.effort);
-  if (args.systemPrompt) {
-    cliArgs.push("--system-prompt", args.systemPrompt);
-  }
-  if (args.appendSystemPrompt) {
-    cliArgs.push("--append-system-prompt", args.appendSystemPrompt);
-  }
-  if (args.permissionMode) {
-    cliArgs.push("--permission-mode", args.permissionMode);
-  }
-  if (args.maxTurns) {
-    cliArgs.push("--max-turns", String(args.maxTurns));
-  }
-  if (Array.isArray(args.allowedTools) && args.allowedTools.length > 0) {
-    cliArgs.push("--allowedTools", ...args.allowedTools);
-  }
-  if (Array.isArray(args.disallowedTools) && args.disallowedTools.length > 0) {
-    cliArgs.push("--disallowedTools", ...args.disallowedTools);
-  }
-  if (Array.isArray(args.addDirs)) {
-    for (const dir of args.addDirs) {
-      cliArgs.push("--add-dir", dir);
-    }
-  }
-
-  return cliArgs;
+function isBlindIsolatedTask(taskRecord, execution = null) {
+  if (execution?.independentPacket) return true;
+  if (!taskRecord) return false;
+  return (
+    taskRecord.metadata?.isolationProfile === "blind" ||
+    ["blind_review", "blind_analysis"].includes(taskRecord.metadata?.taskKind) ||
+    Boolean(taskRecord.metadata?.workRunBinding?.independent)
+  );
 }
 
 // =============================================================================
@@ -145,6 +60,18 @@ server.registerTool(
         taskId: {
           type: "string",
           description: "Optional existing task ID to bind/continue without creating a duplicate task.",
+        },
+        sessionId: {
+          type: "string",
+          description: "Optional existing Claude Code session ID to resume for prompt-cache reuse.",
+        },
+        reuseWarmSession: {
+          type: "boolean",
+          description: "Reuse an idle warm Claude Code session in the same cwd/model within the 5-minute cache TTL (blocked on blind tasks).",
+        },
+        waitForCompletion: {
+          type: "boolean",
+          description: "If false, launch detached async execution and return immediately to preserve caller prompt cache (default: true).",
         },
         cwd: {
           type: "string",
@@ -270,25 +197,134 @@ server.registerTool(
       };
     }
 
+    if (args.reuseWarmSession && isBlindIsolatedTask(original || taskRecord, execution)) {
+      throw new Error("Warm session reuse is prohibited on blind-isolated or independent tasks.");
+    }
+
+    const attemptId = `attempt-${crypto.randomUUID().slice(0, 12)}`;
+    const warmHit =
+      !args.sessionId && !taskRecord.bound_conversation_id && args.reuseWarmSession
+        ? bridgeDb.findWarmReusableSession({
+            agent: "claude-code",
+            cwd,
+            model: effectiveModel,
+            excludeTaskId: taskRecord.id,
+            reserveForTaskId: taskRecord.id,
+            attemptId,
+            customAliases,
+          })
+        : null;
+    const resumeSessionId =
+      args.sessionId || taskRecord.bound_conversation_id || warmHit?.sessionId || null;
+    const existingPrefix = resumeSessionId
+      ? bridgeDb.resolveSessionPrefixContract({
+          taskId: taskRecord.id,
+          agent: "claude-code",
+          sessionId: resumeSessionId,
+        }) || warmHit?.prefixContract || null
+      : null;
+
+    const effectivePrefixArgs = {
+      model: effectiveModel || existingPrefix?.model || null,
+      effort: args.effort ?? existingPrefix?.effort ?? null,
+      systemPrompt: args.systemPrompt ?? existingPrefix?.systemPrompt ?? null,
+      appendSystemPrompt:
+        args.appendSystemPrompt ?? existingPrefix?.appendSystemPrompt ?? null,
+      permissionMode:
+        args.permissionMode ?? existingPrefix?.permissionMode ?? null,
+      maxTurns: args.maxTurns ?? null,
+      allowedTools: Array.isArray(args.allowedTools)
+        ? args.allowedTools
+        : Array.isArray(existingPrefix?.allowedTools)
+          ? existingPrefix.allowedTools
+          : null,
+      disallowedTools: Array.isArray(args.disallowedTools)
+        ? args.disallowedTools
+        : Array.isArray(existingPrefix?.disallowedTools)
+          ? existingPrefix.disallowedTools
+          : null,
+      addDirs: Array.isArray(args.addDirs)
+        ? args.addDirs
+        : Array.isArray(existingPrefix?.addDirs)
+          ? existingPrefix.addDirs
+          : null,
+    };
+
+    const prefixContract = {
+      model: effectivePrefixArgs.model,
+      effort: effectivePrefixArgs.effort,
+      systemPrompt: effectivePrefixArgs.systemPrompt,
+      appendSystemPrompt: effectivePrefixArgs.appendSystemPrompt,
+      permissionMode: effectivePrefixArgs.permissionMode,
+      allowedTools: effectivePrefixArgs.allowedTools,
+      disallowedTools: effectivePrefixArgs.disallowedTools,
+      addDirs: effectivePrefixArgs.addDirs,
+    };
+
     bridgeDb.claimTask({
       taskId: taskRecord.id,
       agent: "claude-code",
-      conversationId: taskRecord.bound_conversation_id,
-      model: effectiveModel,
+      conversationId: resumeSessionId,
+      model: effectivePrefixArgs.model,
     });
-    const cliArgs = buildClaudeCliArgs({ ...args, model: effectiveModel }, { resumeSessionId: taskRecord.bound_conversation_id });
+    bridgeDb.recordSessionPrefixContract({
+      taskId: taskRecord.id,
+      agent: "claude-code",
+      sessionId: resumeSessionId,
+      contract: prefixContract,
+    });
+    const cliArgs = buildClaudeCliArgs(effectivePrefixArgs, {
+      resumeSessionId,
+    });
 
-    const execResult = await runCommand({
-      command: claudeBin,
-      args: cliArgs,
-      cwd,
-      stdinText: args.prompt,
-      timeoutMs: args.timeoutMs || 300_000,
-    });
+    const cacheReuse = {
+      resumed: Boolean(resumeSessionId),
+      reusedWarmSession: Boolean(warmHit?.sessionId),
+      sessionId: resumeSessionId,
+      ...(warmHit ? { idleMs: warmHit.ageMs } : {}),
+    };
+
+    if (args.waitForCompletion === false && !execution) {
+      return launchDetachedCliExecution({
+        dbPath: bridgeDb.dbPath,
+        agent: "claude-code",
+        callerAgent: defaultCaller,
+        taskId: taskRecord.id,
+        attemptId,
+        command: claudeBin,
+        cliArgs,
+        cwd,
+        stdinText: args.prompt,
+        prompt: args.prompt,
+        timeoutMs: args.timeoutMs || 300_000,
+        resumeSessionId,
+        requiredModel,
+        effectiveModel: effectivePrefixArgs.model,
+        customAliases,
+        completeTaskOnExit: Boolean(args.completeTaskOnExit),
+        prefixContract,
+        binding: taskRecord.binding,
+        cacheReuse,
+      });
+    }
+
+    let execResult;
+    try {
+      execResult = await runCommand({
+        command: claudeBin,
+        args: cliArgs,
+        cwd,
+        stdinText: args.prompt,
+        timeoutMs: args.timeoutMs || 300_000,
+      });
+    } finally {
+      bridgeDb.clearTaskInFlightSession({ taskId: taskRecord.id, attemptId });
+    }
 
     const parsed = parseClaudeJsonOutput(execResult.stdout);
     const isSuccess = execResult.ok && !parsed.isError;
     const reportedModel = parsed.actualModel || null;
+    const effectiveSessionId = parsed.sessionId || resumeSessionId;
 
     if (isSuccess) {
       if (requiredModel && parsed.actualModel) {
@@ -306,7 +342,7 @@ server.registerTool(
             errorCode: modelCheck.code,
             error: modelCheck.error,
             taskId: taskRecord.id,
-            sessionId: parsed.sessionId,
+            sessionId: effectiveSessionId,
           };
         }
       }
@@ -314,9 +350,15 @@ server.registerTool(
       bridgeDb.verifyAndBindTask({
         taskId: taskRecord.id,
         actualModel: reportedModel,
-        conversationId: parsed.sessionId,
+        conversationId: effectiveSessionId,
         modelSource: parsed.actualModel ? "claude_json_output" : "cli_flag",
         strictModel: false,
+      });
+      bridgeDb.recordSessionPrefixContract({
+        taskId: taskRecord.id,
+        agent: "claude-code",
+        sessionId: effectiveSessionId,
+        contract: prefixContract,
       });
 
       const shouldComplete =
@@ -329,9 +371,9 @@ server.registerTool(
             taskId: taskRecord.id,
             status: "completed",
             result: parsed.response,
-            sessionId: parsed.sessionId,
+            sessionId: effectiveSessionId,
             model: reportedModel,
-            ...nativeWorkRunCompletion(execution, "claude-code", parsed.sessionId, args.evidenceRefs),
+            ...nativeWorkRunCompletion(execution, "claude-code", effectiveSessionId, args.evidenceRefs),
           })
         : bridgeDb.updateTaskPhase({
             taskId: taskRecord.id,
@@ -341,8 +383,8 @@ server.registerTool(
 
       bridgeDb.recordSession({
         agent: "claude-code",
-        externalSessionId: parsed.sessionId,
-        model: reportedModel,
+        externalSessionId: effectiveSessionId,
+        model: reportedModel || effectivePrefixArgs.model || null,
         cwd,
         lastPrompt: args.prompt,
         lastResponse: parsed.response,
@@ -351,7 +393,7 @@ server.registerTool(
       return {
         ok: true,
         agent: "claude-code",
-        sessionId: parsed.sessionId,
+        sessionId: effectiveSessionId,
         taskId: taskRecord.id,
         binding: finalTask.binding,
         ...(execution && shouldComplete ? { workRunReceipt: finalTask } : {}),
@@ -360,6 +402,8 @@ server.registerTool(
           phaseLabel: finalTask.phase_label,
         },
         response: parsed.response,
+        ...(parsed.cacheUsage ? { usage: parsed.cacheUsage } : {}),
+        cacheReuse: { ...cacheReuse, sessionId: effectiveSessionId },
         costUsd: parsed.costUsd,
         exitCode: execResult.exitCode,
         timedOut: execResult.timedOut,
@@ -444,7 +488,30 @@ server.registerTool(
         permissionMode: {
           type: "string",
           enum: ["default", "acceptEdits", "plan", "bypassPermissions"],
-          description: "Permission mode.",
+          description: "Permission mode (defaults to the session's initial permissionMode).",
+        },
+        systemPrompt: {
+          type: "string",
+          description: "Optional custom system prompt (defaults to the session's initial systemPrompt).",
+        },
+        appendSystemPrompt: {
+          type: "string",
+          description: "Optional appended system prompt (defaults to the session's initial appendSystemPrompt).",
+        },
+        allowedTools: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional allowed tools (defaults to the session's initial allowedTools).",
+        },
+        disallowedTools: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional disallowed tools (defaults to the session's initial disallowedTools).",
+        },
+        addDirs: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional additional directories (defaults to the session's initial addDirs).",
         },
         timeoutMs: {
           type: "number",
@@ -469,12 +536,10 @@ server.registerTool(
       bridgeDb.createTask({ taskId: args.taskId, assignedTo: "claude-code", requiredModel: args.model, cwd: args.cwd });
       if (!boundTask.bound_conversation_id || (args.sessionId && args.sessionId !== boundTask.bound_conversation_id)) throw new Error("Resume session binding mismatch or missing identity");
     }
-    args = { ...args, model: args.model || boundTask?.required_model || null };
     const cwd = args.cwd || boundTask?.cwd || process.cwd();
     const readiness = checkExecutionReadiness(boundTask, "claude-cli", cwd);
     if (!readiness.ok) return readiness;
     if (readiness.deliveryMode !== "direct" && args.permissionMode && args.permissionMode !== "plan") throw new Error("Permission mode conflicts with the task delivery mode");
-    if (readiness.deliveryMode !== "direct") args = { ...args, permissionMode: "plan" };
     const targetSessionId =
       args.sessionId ||
       (args.taskId
@@ -483,7 +548,39 @@ server.registerTool(
       bridgeDb.getLatestSession("claude-code")?.external_session_id ||
       null;
 
-    const cliArgs = buildClaudeCliArgs(args, {
+    const existingPrefix = bridgeDb.resolveSessionPrefixContract({
+      taskId: args.taskId || null,
+      agent: "claude-code",
+      sessionId: targetSessionId,
+    });
+    const effectiveArgs = {
+      model: args.model || boundTask?.required_model || existingPrefix?.model || null,
+      effort: args.effort ?? existingPrefix?.effort ?? null,
+      permissionMode:
+        readiness.deliveryMode !== "direct"
+          ? "plan"
+          : args.permissionMode ?? existingPrefix?.permissionMode ?? null,
+      systemPrompt: args.systemPrompt ?? existingPrefix?.systemPrompt ?? null,
+      appendSystemPrompt:
+        args.appendSystemPrompt ?? existingPrefix?.appendSystemPrompt ?? null,
+      allowedTools: Array.isArray(args.allowedTools)
+        ? args.allowedTools
+        : Array.isArray(existingPrefix?.allowedTools)
+          ? existingPrefix.allowedTools
+          : null,
+      disallowedTools: Array.isArray(args.disallowedTools)
+        ? args.disallowedTools
+        : Array.isArray(existingPrefix?.disallowedTools)
+          ? existingPrefix.disallowedTools
+          : null,
+      addDirs: Array.isArray(args.addDirs)
+        ? args.addDirs
+        : Array.isArray(existingPrefix?.addDirs)
+          ? existingPrefix.addDirs
+          : null,
+    };
+
+    const cliArgs = buildClaudeCliArgs(effectiveArgs, {
       resumeSessionId: targetSessionId,
       continueLatest: !targetSessionId,
     });
@@ -502,6 +599,12 @@ server.registerTool(
 
     if (isSuccess && boundTask) bridgeDb.verifyAndBindTask({ taskId: args.taskId, actualModel: parsed.actualModel, conversationId: parsed.sessionId, modelSource: "claude_json_output", strictModel: false });
     if (isSuccess) {
+      bridgeDb.recordSessionPrefixContract({
+        taskId: args.taskId || null,
+        agent: "claude-code",
+        sessionId: effectiveSessionId,
+        contract: effectiveArgs,
+      });
       bridgeDb.recordSession({
         agent: "claude-code",
         externalSessionId: effectiveSessionId,
@@ -520,6 +623,7 @@ server.registerTool(
       sessionId: effectiveSessionId,
       actualModel: parsed.actualModel || null,
       response: parsed.response,
+      ...(parsed.cacheUsage ? { usage: parsed.cacheUsage } : {}),
       costUsd: parsed.costUsd,
       exitCode: execResult.exitCode,
       durationMs: execResult.durationMs,
@@ -560,6 +664,15 @@ server.registerTool(
         model: {
           type: "string",
           description: "Optional model override.",
+        },
+        sessionId: {
+          type: "string",
+          description: "Optional review session ID to resume for multi-round review cache reuse.",
+        },
+        effort: {
+          type: "string",
+          enum: ["low", "medium", "high", "xhigh", "max"],
+          description: "Optional reasoning effort.",
         },
         timeoutMs: {
           type: "number",
@@ -604,10 +717,21 @@ server.registerTool(
       };
     }
 
-    const cliArgs = buildClaudeCliArgs({
-      model: args.model,
-      permissionMode: "plan",
-    });
+    const existingPrefix = args.sessionId
+      ? bridgeDb.resolveSessionPrefixContract({
+          agent: "claude-code",
+          sessionId: args.sessionId,
+        })
+      : null;
+    const cliArgs = buildClaudeCliArgs(
+      {
+        ...(existingPrefix || {}),
+        model: args.model || existingPrefix?.model || null,
+        effort: args.effort ?? existingPrefix?.effort ?? null,
+        permissionMode: "plan",
+      },
+      { resumeSessionId: args.sessionId || null }
+    );
 
     const execResult = await runCommand({
       command: claudeBin,
@@ -618,11 +742,23 @@ server.registerTool(
     });
 
     const parsed = parseClaudeJsonOutput(execResult.stdout);
+    const effectiveSessionId = parsed.sessionId || args.sessionId || null;
+    if (execResult.ok && !parsed.isError && effectiveSessionId) {
+      bridgeDb.recordSession({
+        agent: "claude-code",
+        externalSessionId: effectiveSessionId,
+        model: parsed.actualModel || args.model || null,
+        cwd,
+        lastPrompt: fullPrompt,
+        lastResponse: parsed.response,
+      });
+    }
     return {
       ok: execResult.ok && !parsed.isError,
       agent: "claude-code",
-      sessionId: parsed.sessionId,
+      sessionId: effectiveSessionId,
       reviewOutput: parsed.response,
+      ...(parsed.cacheUsage ? { usage: parsed.cacheUsage } : {}),
       exitCode: execResult.exitCode,
       durationMs: execResult.durationMs,
       stderr: execResult.stderr || undefined,
@@ -638,6 +774,7 @@ server.registerTool(
     name: "claude_status",
     description:
       "Check Claude Code CLI availability, binary path, version, current cursor seq, and pending Claude Code tasks/messages in the shared bridge.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       additionalProperties: false,

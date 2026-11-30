@@ -124,9 +124,28 @@ export class McpStdioServer {
     this._lastToolsSignature = null;
   }
 
+  _canonicalJson(value) {
+    if (Array.isArray(value)) {
+      return `[${value.map((v) => this._canonicalJson(v)).join(",")}]`;
+    }
+    if (value && typeof value === "object") {
+      const keys = Object.keys(value).sort();
+      return `{${keys
+        .filter((k) => value[k] !== undefined)
+        .map((k) => `${JSON.stringify(k)}:${this._canonicalJson(value[k])}`)
+        .join(",")}}`;
+    }
+    return JSON.stringify(value);
+  }
+
   _computeToolsSignature(tools = []) {
-    return JSON.stringify(
-      tools.map((t) => ({ name: t.name, inputSchema: t.inputSchema }))
+    return this._canonicalJson(
+      tools.map((t) => ({
+        name: t.name,
+        description: t.description || "",
+        inputSchema: t.inputSchema,
+        annotations: t.annotations || null,
+      }))
     );
   }
 
@@ -180,8 +199,10 @@ export class McpStdioServer {
           try {
             const parsed = JSON.parse(line);
             if (!Object.prototype.hasOwnProperty.call(parsed, "id")) {
-              // Forward any JSON-RPC notifications emitted by the fresh worker
-              this._send(parsed);
+              // Forward any JSON-RPC notifications emitted by the fresh worker (except internal sig probes)
+              if (msg.id !== "__hotreload_sig_probe__") {
+                this._send(parsed);
+              }
               continue;
             }
             if (parsed.id === msg.id) {
@@ -214,19 +235,21 @@ export class McpStdioServer {
    * @param {object} definition.inputSchema
    * @param {(args: Record<string, any>) => Promise<any> | any} handler
    */
-  registerTool({ name, description, inputSchema }, handler) {
+  registerTool({ name, description, inputSchema, annotations }, handler) {
     const normalizedSchema = {
       type: "object",
       properties: {},
       additionalProperties: false,
       ...(inputSchema || {}),
     };
+    const definition = {
+      name,
+      description,
+      inputSchema: normalizedSchema,
+      ...(annotations && typeof annotations === "object" ? { annotations } : {}),
+    };
     this.tools.set(name, {
-      definition: {
-        name,
-        description,
-        inputSchema: normalizedSchema,
-      },
+      definition,
       handler: (args) => {
         if (this.executionAdmission?.names.has(name)) this.executionAdmission.admit();
         return handler(args);
@@ -313,11 +336,29 @@ export class McpStdioServer {
         const watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
           if (filename && !filename.endsWith(".mjs")) return;
           if (debounceTimer) clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(() => {
-            this._send({
-              jsonrpc: "2.0",
-              method: "notifications/tools/list_changed",
-            });
+          debounceTimer = setTimeout(async () => {
+            try {
+              const delegated = await this._delegateToFreshWorker({
+                jsonrpc: "2.0",
+                id: "__hotreload_sig_probe__",
+                method: "tools/list",
+                params: {},
+              });
+              if (Array.isArray(delegated?.result?.tools)) {
+                const baseSig =
+                  this._lastToolsSignature ??
+                  this._computeToolsSignature(
+                    Array.from(this.tools.values()).map((t) => t.definition)
+                  );
+                const nextSig = this._computeToolsSignature(delegated.result.tools);
+                this._lastToolsSignature = nextSig;
+                if (nextSig !== baseSig) {
+                  this.sendNotification("notifications/tools/list_changed");
+                }
+              }
+            } catch {
+              // ignore transient mid-save syntax/IO error
+            }
           }, 150);
         });
         watcher.on("error", () => watcher.close()); // tools/list and tools/call still inspect source mtime.

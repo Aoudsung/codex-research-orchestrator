@@ -55,12 +55,53 @@ export function nativeWorkRunCompletion(execution, actorAgent, sessionId, eviden
  * @param {string} stdout
  * @param {string} [stderr]
  */
+export function computeCacheUsage({
+  inputTokens = null,
+  cachedInputTokens = null,
+  cacheWriteTokens = null,
+  outputTokens = null,
+  inputIncludesCached = false,
+} = {}) {
+  if (
+    inputTokens == null &&
+    cachedInputTokens == null &&
+    cacheWriteTokens == null &&
+    outputTokens == null
+  ) {
+    return null;
+  }
+  const num = (v) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+  const rawIn = num(inputTokens);
+  const cached = num(cachedInputTokens);
+  const write = num(cacheWriteTokens);
+  const out = num(outputTokens);
+  const uncachedInputTokens = inputIncludesCached
+    ? Math.max(0, rawIn - cached)
+    : rawIn + write;
+  const totalPromptTokens = uncachedInputTokens + cached;
+  const cacheHitRate =
+    totalPromptTokens > 0
+      ? Number((cached / totalPromptTokens).toFixed(4))
+      : null;
+  return {
+    inputTokens: rawIn,
+    uncachedInputTokens,
+    cachedInputTokens: cached,
+    cacheWriteTokens: write,
+    outputTokens: out,
+    totalPromptTokens,
+    cacheHitRate,
+  };
+}
+
 export function parseCliRuntimeMetadata(stdout = "", stderr = "", { captureCommandEvidence = false } = {}) {
   let actualModel = null;
   let modelVerifiedBy = null;
   let conversationId = null;
   let initEvent = null;
   let terminalStatus = null;
+  let cacheUsage = null;
   const deniedActions = [];
   const toolErrors = [];
   const assistantChunks = [];
@@ -101,6 +142,40 @@ export function parseCliRuntimeMetadata(stdout = "", stderr = "", { captureComma
           terminalStatus = ev.result.status || null;
           if (Array.isArray(ev.result.denied_actions)) deniedActions.push(...ev.result.denied_actions);
           if (typeof ev.result.response === "string") assistantChunks.push(ev.result.response);
+          if (ev.result.usage && typeof ev.result.usage === "object") {
+            const u = ev.result.usage;
+            cacheUsage = computeCacheUsage({
+              inputTokens: u.input_tokens ?? u.prompt_tokens ?? null,
+              cachedInputTokens:
+                u.cache_read_tokens ??
+                u.cache_read_input_tokens ??
+                u.cached_input_tokens ??
+                null,
+              cacheWriteTokens:
+                u.cache_creation_input_tokens ?? u.cache_write_tokens ?? null,
+              outputTokens: u.output_tokens ?? u.completion_tokens ?? null,
+              inputIncludesCached:
+                Object.hasOwn(u, "cached_input_tokens") &&
+                !Object.hasOwn(u, "cache_read_tokens"),
+            });
+          }
+        } else if (ev.usage && typeof ev.usage === "object") {
+          const u = ev.usage;
+          const parsedUsage = computeCacheUsage({
+            inputTokens: u.input_tokens ?? u.prompt_tokens ?? null,
+            cachedInputTokens:
+              u.cache_read_tokens ??
+              u.cache_read_input_tokens ??
+              u.cached_input_tokens ??
+              null,
+            cacheWriteTokens:
+              u.cache_creation_input_tokens ?? u.cache_write_tokens ?? null,
+            outputTokens: u.output_tokens ?? u.completion_tokens ?? null,
+            inputIncludesCached:
+              Object.hasOwn(u, "cached_input_tokens") &&
+              !Object.hasOwn(u, "cache_read_tokens"),
+          });
+          if (parsedUsage) cacheUsage = parsedUsage;
         }
 
         // Also check top-level metadata fields on other structured events
@@ -186,6 +261,7 @@ export function parseCliRuntimeMetadata(stdout = "", stderr = "", { captureComma
     toolErrors,
     eventCount: events.length,
     responseText,
+    cacheUsage,
   };
   if (captureCommandEvidence) {
     result.commandEvidence = [];
@@ -568,6 +644,7 @@ export function buildAgySessionSettings({
   readRoots = [],
   writeRoots = [],
   forbiddenOperations = [],
+  mcpPolicy = null,
 } = {}) {
   const absCwd = path.resolve(cwd);
   const allow = [`read_file(${absCwd})`];
@@ -583,18 +660,37 @@ export function buildAgySessionSettings({
     )
   );
 
-  allow.push(
-    "mcp(cro_codex/*)",
-    "mcp(cro_antigravity/*)",
-    "mcp(codex_bridge/*)",
-    "mcp(antigravity_bridge/*)",
-    "mcp(research_memory/*)"
-  );
-  if (!forbiddenSet.has("claude-code")) {
-    allow.push("mcp(cro_claude_code/*)", "mcp(claude_code_bridge/*)");
+  const deny = [];
+  if (mcpPolicy?.stripAllMcp) {
+    deny.push("mcp(*)");
+  } else if (mcpPolicy?.stripBridgeMcp) {
+    deny.push(
+      "mcp(agent_bridge/*)",
+      "mcp(codex_bridge/*)",
+      "mcp(claude_code_bridge/*)",
+      "mcp(antigravity_bridge/*)",
+      "mcp(cro_agent_bridge/*)",
+      "mcp(cro_codex/*)",
+      "mcp(cro_claude_code/*)",
+      "mcp(cro_antigravity/*)"
+    );
+  } else if (mcpPolicy?.allowBridgeOnly) {
+    allow.push("mcp(agent_bridge/*)", "mcp(cro_agent_bridge/*)");
+  } else {
+    allow.push(
+      "mcp(agent_bridge/*)",
+      "mcp(cro_agent_bridge/*)",
+      "mcp(cro_codex/*)",
+      "mcp(cro_antigravity/*)",
+      "mcp(codex_bridge/*)",
+      "mcp(antigravity_bridge/*)",
+      "mcp(research_memory/*)"
+    );
+    if (!forbiddenSet.has("claude-code")) {
+      allow.push("mcp(cro_claude_code/*)", "mcp(claude_code_bridge/*)");
+    }
   }
 
-  const deny = [];
   if (deliveryMode !== "direct") {
     deny.push("write_file(*)", "edit_file(*)");
   }
@@ -609,10 +705,10 @@ export function buildAgySessionSettings({
   }
 
   const permissions = {
-    allow: [...new Set(allow)],
+    allow: [...new Set(allow)].sort(),
   };
   if (deny.length > 0) {
-    permissions.deny = [...new Set(deny)];
+    permissions.deny = [...new Set(deny)].sort();
   }
 
   return {
@@ -669,7 +765,7 @@ export function evaluateGpuPlacement({
  * Build `agy` CLI argument array for headless `--output-format stream-json` execution.
  */
 export function buildAgyCliArgs({
-  prompt,
+  prompt = null,
   model = null,
   conversationId = null,
   effort = null,
@@ -679,9 +775,14 @@ export function buildAgyCliArgs({
   readRoots = [],
   writeRoots = [],
   forbiddenOperations = [],
+  mcpPolicy = null,
+  streamInput = false,
 } = {}) {
   const absCwd = path.resolve(cwd);
   const cliArgs = ["--output-format", "stream-json"];
+  if (streamInput) {
+    cliArgs.push("--input-format", "stream-json");
+  }
   if (sandbox !== false) {
     cliArgs.push("--sandbox");
   }
@@ -698,11 +799,13 @@ export function buildAgyCliArgs({
     try {
       if (fs.existsSync(absRoot) && fs.statSync(absRoot).isDirectory()) {
         extraDirs.add(absRoot);
-        cliArgs.push("--add-dir", absRoot);
       }
     } catch {
       // ignore unreachable candidate dir; preflight checks readRoots separately
     }
+  }
+  for (const absRoot of [...extraDirs].sort()) {
+    cliArgs.push("--add-dir", absRoot);
   }
 
   const settings = buildAgySessionSettings({
@@ -711,6 +814,7 @@ export function buildAgyCliArgs({
     readRoots,
     writeRoots,
     forbiddenOperations,
+    mcpPolicy,
   });
   cliArgs.push("--settings", JSON.stringify(settings));
 
@@ -723,7 +827,137 @@ export function buildAgyCliArgs({
   if (effort) {
     cliArgs.push("--effort", effort);
   }
-  cliArgs.push("-p", prompt);
+  if (prompt !== null && prompt !== undefined) {
+    cliArgs.push("-p", prompt);
+  }
+  return cliArgs;
+}
+
+/**
+ * Canonical Codex CLI argument builder shared across `codex_exec`, `codex_resume`,
+ * and `cli_resume` wakeup so resumed turns replay sandbox, effort, and config overrides
+ * without invalid `-s`/`-C`/`--approve-for-me` flags on `exec resume`.
+ */
+export function buildCodexExecCliArgs({
+  isResume = false,
+  sessionId = null,
+  useLast = false,
+  tmpLastMsgFile = null,
+  cwd = null,
+  model = null,
+  sandbox = null,
+  approveForMe = false,
+  ephemeral = false,
+  skipGitRepoCheck = true,
+  images = [],
+  effort = null,
+  configOverrides = [],
+  remoteUrl = null,
+} = {}) {
+  const cliArgs = isResume ? ["exec", "resume", "--json"] : ["exec", "--json"];
+  if (tmpLastMsgFile) {
+    cliArgs.push("-o", tmpLastMsgFile);
+  }
+  if (!isResume && cwd) {
+    cliArgs.push("-C", cwd);
+  }
+  if (model) {
+    cliArgs.push("-m", model);
+  }
+  if (sandbox) {
+    if (isResume) {
+      cliArgs.push("-c", `sandbox_mode=${JSON.stringify(sandbox)}`);
+    } else {
+      cliArgs.push("-s", sandbox);
+    }
+  }
+  if (!isResume && approveForMe) {
+    cliArgs.push("--approve-for-me");
+  }
+  if (ephemeral) {
+    cliArgs.push("--ephemeral");
+  }
+  if (skipGitRepoCheck !== false) {
+    cliArgs.push("--skip-git-repo-check");
+  }
+  if (remoteUrl) {
+    cliArgs.push("--remote", remoteUrl);
+  }
+  if (Array.isArray(images)) {
+    for (const img of images) {
+      cliArgs.push("-i", img);
+    }
+  }
+  if (effort) {
+    cliArgs.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
+  }
+  if (Array.isArray(configOverrides)) {
+    for (const cfg of configOverrides) {
+      if (isResume && sandbox && /^\s*sandbox_mode\s*=/.test(cfg)) continue;
+      if (effort && /^\s*model_reasoning_effort\s*=/.test(cfg)) continue;
+      cliArgs.push("-c", cfg);
+    }
+  }
+  if (isResume) {
+    if (sessionId) {
+      cliArgs.push(sessionId);
+    } else if (useLast) {
+      cliArgs.push("--last");
+    }
+  }
+  cliArgs.push("-");
+  return cliArgs;
+}
+
+/**
+ * Canonical Claude Code CLI argument builder shared across `claude_exec`, `claude_resume`,
+ * `claude_review`, and `claude_cli` wakeup to preserve exact prefix flags.
+ */
+export function buildClaudeCliArgs(
+  args = {},
+  { resumeSessionId = null, continueLatest = false } = {}
+) {
+  const cliArgs = ["-p", "--output-format", "json"];
+
+  if (resumeSessionId) {
+    cliArgs.push("--resume", resumeSessionId);
+  } else if (continueLatest) {
+    cliArgs.push("--continue");
+  }
+
+  if (args.model) {
+    cliArgs.push("--model", args.model);
+  }
+  if (args.effort) {
+    cliArgs.push("--effort", args.effort);
+  }
+  if (args.systemPrompt) {
+    cliArgs.push("--system-prompt", args.systemPrompt);
+  }
+  if (args.appendSystemPrompt) {
+    cliArgs.push("--append-system-prompt", args.appendSystemPrompt);
+  }
+  if (args.permissionMode) {
+    cliArgs.push("--permission-mode", args.permissionMode);
+  }
+  if (args.maxTurns) {
+    cliArgs.push("--max-turns", String(args.maxTurns));
+  }
+  if (Array.isArray(args.allowedTools) && args.allowedTools.length > 0) {
+    cliArgs.push("--allowedTools", ...args.allowedTools);
+  }
+  if (Array.isArray(args.disallowedTools) && args.disallowedTools.length > 0) {
+    cliArgs.push("--disallowedTools", ...args.disallowedTools);
+  }
+  if (Array.isArray(args.addDirs)) {
+    for (const dir of args.addDirs) {
+      cliArgs.push("--add-dir", dir);
+    }
+  }
+  if (Array.isArray(args.extraFlags) && args.extraFlags.length > 0) {
+    cliArgs.push(...args.extraFlags);
+  }
+
   return cliArgs;
 }
 
@@ -778,13 +1012,13 @@ export function classifyExecutionError(stderrOrError = "", stdout = "") {
     };
   }
 
-  if (/permission check failed|permission denied|not authorized|approval required/i.test(combined)) {
+  if (/permission check failed|permission denied|not authorized|approval required/i.test(stderrOrError)) {
     return {
       category: "MCP_OR_FS_PERMISSION_DENIED",
       deterministic: true,
       retryable: false,
-      fallbackTool: "bridge_preflight_task",
-      message: `Tool or filesystem permission denied. Run 'bridge_preflight_task' to inspect the task permission delta; obtain authority through the host: ${stderrOrError.slice(0, 240)}`,
+      fallbackTool: "bridge_status",
+      message: `Tool or filesystem permission denied. Inspect task scope via 'bridge_status(action="task")' (or pass authorized readRoots/writeRoots in 'bridge_dispatch'): ${stderrOrError.slice(0, 240)}`,
     };
   }
 

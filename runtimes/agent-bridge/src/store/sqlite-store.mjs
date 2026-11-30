@@ -29,8 +29,10 @@ export class SqliteStore {
    * @param {string} dbPath
    */
   constructor(dbPath) {
-    this.dbPath = path.resolve(dbPath);
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    this.dbPath = dbPath === ":memory:" ? ":memory:" : path.resolve(dbPath);
+    if (this.dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    }
     this.db = new DatabaseSync(this.dbPath, { timeout: 10000 });
     this._txDepth = 0;
     this._savepointCounter = 0;
@@ -1750,9 +1752,26 @@ export class SqliteStore {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_key) DO UPDATE SET
            external_session_id = COALESCE(excluded.external_session_id, agent_sessions.external_session_id),
-           model = COALESCE(excluded.model, agent_sessions.model),
-           cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE agent_sessions.cwd END,
-           summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE agent_sessions.summary END,
+           model = CASE
+             WHEN excluded.external_session_id IS NOT NULL
+               AND excluded.external_session_id != COALESCE(agent_sessions.external_session_id, '')
+             THEN excluded.model
+             ELSE COALESCE(excluded.model, agent_sessions.model)
+           END,
+           cwd = CASE
+             WHEN excluded.external_session_id IS NOT NULL
+               AND excluded.external_session_id != COALESCE(agent_sessions.external_session_id, '')
+             THEN excluded.cwd
+             WHEN excluded.cwd != '' THEN excluded.cwd
+             ELSE agent_sessions.cwd
+           END,
+           summary = CASE
+             WHEN excluded.external_session_id IS NOT NULL
+               AND excluded.external_session_id != COALESCE(agent_sessions.external_session_id, '')
+             THEN excluded.summary
+             WHEN excluded.summary != '' THEN excluded.summary
+             ELSE agent_sessions.summary
+           END,
            last_prompt = excluded.last_prompt,
            last_response = excluded.last_response,
            updated_at = excluded.updated_at`

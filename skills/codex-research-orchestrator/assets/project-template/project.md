@@ -16,7 +16,7 @@ Claude (`claude-code`) is disabled unless explicitly overridden in `controls.md`
 | Coordinator (non-coding) | Codex Lead | Codex | Control/ledger only | high |
 | Chief Macro Architect | ChatGPT Web Pro | Web Project (15m `Luna` check) | Grounding bundle/repo | pro_max |
 | Co-Design & Panoramic Scan | Gemini Carbon | Pinned PI -> Antigravity | Read-only + diff proposal | high |
-| Formalization, Efficiency & Blind Review | GPT Astra | Codex (`architect`/`reviewer`) | Read/review only | judged (`high`/`xhigh`) |
+| Formalization, Efficiency & Blind Review | GPT Astra | Codex (`architect`/`reviewer`) | Read/review only | judged (`xhigh`/`max`) |
 | Implementation & Server Runs | Gemini Argon / GPT Sol (project catalog) / Kimi / DeepSeek | Pinned PI/Agy / Codex / PI | Exclusive `writeRoots` | judged per task |
 | L0 Server & Pro Observer | GPT-6 Luna | Codex `default`/`explorer` | Read-only | low |
 

@@ -740,6 +740,34 @@ def provider_status(peers):
     return {peer: {"executable": shutil.which(AGENTS[peer][0]), "authentication": "not-verified"} for peer in peers}
 
 
+def unified_entries_for(project, client, runtime, node, providers, tool_profile="compact"):
+    resolved_profile = "compact" if tool_profile in ("auto", "compact") else tool_profile
+    environment = {
+        "AGENT_BRIDGE_DB": str(safe_path(project, ".agent-bridge/bridge.sqlite")),
+        "MCP_CALLER_AGENT": client,
+        "BRIDGE_TOOL_PROFILE": resolved_profile,
+    }
+    if safe_path(project, ".research-memory/memory.sqlite3").is_file():
+        environment["RESEARCH_MEMORY_PROJECT"] = str(project.resolve())
+        environment["RESEARCH_MEMORY_PYTHON"] = str(Path(sys.executable).resolve())
+    for peer in sorted(AGENTS):
+        exe = providers.get(peer, {}).get("executable")
+        if exe:
+            environment[AGENTS[peer][1]] = str(Path(exe).resolve())
+    entry = {
+        "command": node,
+        "args": [str(runtime / "src/servers/agent-bridge-mcp.mjs")],
+        "env": environment,
+    }
+    if client == "codex":
+        entry["tool_timeout_sec"] = 660
+    elif client == "claude-code":
+        entry["timeout"] = 660000
+    else:
+        entry["timeoutSeconds"] = 660
+    return {"cro_agent_bridge": entry}
+
+
 def entries_for(project, client, peers, runtime, node, providers, tool_profile="auto"):
     entries = {}
     for index, peer in enumerate(peers):
@@ -853,7 +881,11 @@ def merged_config(client, old, owned, desired):
 
 
 def connect(args, project):
-    peers = selected_peers(args.peers, args.client)
+    unified = bool(getattr(args, "unified", False))
+    if unified:
+        peers = selected_peers(args.peers, args.client) if args.peers else sorted(a for a in AGENTS if a != args.client)
+    else:
+        peers = selected_peers(args.peers, args.client)
     runtime, location = runtime_at(project)
     if runtime is None:
         raise SetupError("Optional bridge runtime is missing; install from the complete bundle before connect")
@@ -861,13 +893,20 @@ def connect(args, project):
     node = node_status(args.node)
     if node["status"] != "ready":
         raise SetupError("Connect needs Node >=24; install it or pass --node /absolute/path/to/node")
-    providers = provider_status(peers)
+    providers = provider_status(sorted(AGENTS) if unified else peers)
     tool_profile = getattr(args, "tool_profile", "auto")
-    entries = entries_for(project, args.client, peers, runtime, node["path"], providers, tool_profile=tool_profile)
+    if unified:
+        entries = unified_entries_for(project, args.client, runtime, node["path"], providers, tool_profile=tool_profile)
+    else:
+        entries = entries_for(project, args.client, peers, runtime, node["path"], providers, tool_profile=tool_profile)
     export, manifest, config = connection_paths(args.client)
     state = connection_state(project, args.client)
     state["generated"] = entries
     state["peers"] = peers
+    if unified:
+        state["unified"] = True
+    else:
+        state.pop("unified", None)
     generated = toml_config(entries) if args.client == "codex" else json_text({"mcpServers": entries})
     files = {export: generated}
     applied = bool(args.apply and config)
@@ -881,14 +920,19 @@ def connect(args, project):
     if applied:
         next_action = f"Reopen {args.client} in {project} and inspect its MCP server status."
     else:
-        extra = ["--client", args.client, "--peers", *peers, "--node", node["path"]]
+        extra = ["--client", args.client]
+        if unified:
+            extra.append("--unified")
+        else:
+            extra.extend(["--peers", *peers])
+        extra.extend(["--node", node["path"]])
         if tool_profile != "auto":
             extra.extend(["--tool-profile", tool_profile])
         extra.append("--apply")
         next_action = cli_command(project, "connect", *extra)
     return result("connect", changed, next_action, generated=str(project / export),
                   applied=str(project / config) if applied else None, client=args.client, peers=peers,
-                  runtime_source=location, providers=providers, backup=saved,
+                  unified=unified, runtime_source=location, providers=providers, backup=saved,
                   authentication="not-verified", host_connectivity="not-verified",
                   note="Configuration only; no providers, models, bridge database or background services were started.")
 
@@ -909,7 +953,10 @@ def config_status(project, client, state, peers):
             applied = "consistent"
         else:
             applied = "missing"
-    requested = {"cro_" + peer.replace("-", "_") for peer in peers}
+    if state.get("unified") and set(state["generated"]) == {"cro_agent_bridge"}:
+        requested = {"cro_agent_bridge"}
+    else:
+        requested = {"cro_" + peer.replace("-", "_") for peer in peers}
     selection_generated = generated == "consistent" and set(state["generated"]) == requested
     return {"generated": generated, "applied": applied, "requested_peers": peers,
             "selection_generated": selection_generated,
@@ -1728,7 +1775,9 @@ def parser():
             command.add_argument("--peers", nargs="+", help="Explicit other agents (space or comma separated)")
             command.add_argument("--node", help="Node >=24 executable path or command")
         if name == "connect":
-            command.add_argument("--tool-profile", choices=("auto", "lead", "worker", "full"), default="auto",
+            command.add_argument("--unified", action="store_true",
+                                 help="Generate single unified V2 agent_bridge server with compact 5-tool schema")
+            command.add_argument("--tool-profile", choices=("auto", "compact", "lead", "worker", "full"), default="auto",
                                  help="MCP bridge tool exposure profile (auto deduplicates multi-peer schemas)")
             command.add_argument("--apply", action="store_true", help="Register project config for Codex, Claude Code or Antigravity CLI/IDE")
         if name == "probe":

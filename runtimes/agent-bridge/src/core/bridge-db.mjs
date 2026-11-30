@@ -42,7 +42,7 @@ export class BridgeDatabase {
    * @param {string} [dbPath]
    */
   constructor(dbPath = resolveBridgeDbPath()) {
-    this.dbPath = path.resolve(dbPath);
+    this.dbPath = dbPath === ":memory:" ? ":memory:" : path.resolve(dbPath);
     this.store = new SqliteStore(this.dbPath);
     this.db = this.store.db;
 
@@ -724,7 +724,7 @@ export class BridgeDatabase {
       if (taskId) {
         const outMsg = this.db
           .prepare(
-            `SELECT COALESCE(MAX(seq), 0) AS m FROM messages WHERE task_id = ? AND from_agent = ?`
+            `SELECT COALESCE(MAX(seq), 0) AS m FROM messages WHERE task_id = ? AND from_agent = ? AND COALESCE(json_extract(metadata_json, '$.asyncCliWorker'), 0) != 1`
           )
           .get(taskId, toAgent);
         const outVal = this.db
@@ -954,6 +954,26 @@ export class BridgeDatabase {
 
   listSessions(agent = null, limit = 20) {
     return this.engine.listSessions(agent, limit);
+  }
+
+  recordSessionPrefixContract(args) {
+    return this.engine.recordSessionPrefixContract(args);
+  }
+
+  resolveSessionPrefixContract(args) {
+    return this.engine.resolveSessionPrefixContract(args);
+  }
+
+  findWarmReusableSession(args) {
+    return this.engine.findWarmReusableSession(args);
+  }
+
+  setTaskInFlightSession(args) {
+    return this.engine.setTaskInFlightSession(args);
+  }
+
+  clearTaskInFlightSession(args) {
+    return this.engine.clearTaskInFlightSession(args);
   }
 
   getSummaryStats() {

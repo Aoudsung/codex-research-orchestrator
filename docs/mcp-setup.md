@@ -33,7 +33,14 @@ Every server exposes the shared message/task tools. You do not need all six poss
 
 ## Generate or apply project configuration
 
-Run from your research project directory. This generates a Codex connection to Claude Code without changing the host configuration:
+Recommended (V2 unified compact bridge — 1 server, 5 compound tools, resident local daemon + warm worker pool):
+
+```sh
+python3 .agents/skills/codex-research-orchestrator/scripts/research_setup.py \
+  connect --project . --client codex --unified --apply
+```
+
+Legacy per-peer setup (generates separate `cro_<peer>` adapters with `lead`/`exec_only` deduplication):
 
 ```sh
 python3 .agents/skills/codex-research-orchestrator/scripts/research_setup.py \
@@ -122,19 +129,21 @@ In a delegated implementation workflow, the external author performs analysis, e
 
 ## Choose the right continuation mode
 
-**Within the current turn:** `bridge_send_message` and `bridge_record_validation` can wait for subsequent delivery updates. Use the returned cursor and receipt. The configured quiet window groups nearby messages.
+**Within the current turn:** `bridge_send_message` and `bridge_record_validation` can wait for subsequent delivery updates. Use the returned cursor and receipt. The configured quiet window groups nearby messages. To stay inside the ~5-minute (300s) LLM prompt-cache TTL across providers, `bridge_wait_for_delivery` caps single-call blocking waits at 240 seconds (`cacheTtlCapped: true`) rather than holding an agent idle until its KV cache expires.
 
-**Across turns:** configure a host route explicitly if the client supports it. Confirm actual acceptance by the bound host and target turn before relying on idle-chat continuation. Inbox events, waiter callbacks, and forwarding-process success are distinct from target-chat execution.
+**Across turns & long delegations (>3 minutes):** configure a host route explicitly and pass `waitForCompletion: false` on `codex_exec`, `claude_exec`, CLI `antigravity_exec`, or `pi_exec` to dispatch detached background execution and preserve the coordinator's prompt cache. For multi-step work on the same `(cwd, model)` within 4.5 minutes (non-blind tasks only), pass `reuseWarmSession: true` or the bound `sessionId` / `taskId` so resumed turns replay the exact initial CLI prefix contract (`sandbox`, `effort`, `permissionMode`, `deliveryMode`, `--settings`, `--add-dir`) without invalidating prefix caches. Confirm actual acceptance by the bound host and target turn before relying on idle-chat continuation. Inbox events, waiter callbacks, and forwarding-process success are distinct from target-chat execution.
 
 When a channel cannot push a result, use only the scoped scheduled check the user authorized. Do not create polling loops for all agents. A timeout preserves the original task; reconcile its status before deciding whether further action is needed.
 
-Generated configurations set an 11-minute tool timeout (`tool_timeout_sec = 660` for Codex, `timeout = 660000` milliseconds for Claude Code, and `timeoutSeconds = 660` for Antigravity), to accommodate the bridge's default 10-minute delivery wait.
+**Schema deduplication:** when mounting multiple bridge servers on one host, set `BRIDGE_TOOL_PROFILE = "lead"` (or `"worker"`) on exactly **one** primary server and `BRIDGE_TOOL_PROFILE = "exec_only"` on all remaining peer adapters, and ensure `MCP_CALLER_AGENT` matches the host (`codex`, `claude-code`, or `antigravity`). Mounting multiple `"full"` servers duplicates 33 shared `bridge_*` schemas (~6k tokens each) into every turn's prompt prefix.
+
+Generated configurations set an 11-minute tool timeout (`tool_timeout_sec = 660` for Codex, `timeout = 660000` milliseconds for Claude Code, and `timeoutSeconds = 660` for Antigravity) as a hard transport ceiling; keep individual blocking waits under 240 seconds for prompt-cache hygiene.
 
 The bridge's actual wait and coalescing values must fit the host and MCP client's supported deadlines. Keep the delivery wait below those limits.
 
 Before unattended use, grant the selected message tools through the host's supported permission controls. Include reading, sending, and replying; connection setup alone grants none of them. In Codex, `approval_policy = "never"` rejects a tool that still requires approval. In Antigravity headless mode, a denied tool can appear in `denied_actions` even with `status: "SUCCESS"`. Use the configured host adapter and verify a real continuation receipt and reply. The [live-client check](validation-v0.3.1.md) documents the tested surfaces and route.
 
-For small checks, select a low-cost model and pass `effort: "low"` to `claude_exec`, `claude_resume`, or CLI-backed `antigravity_exec`. Codex execution accepts `model_reasoning_effort="low"` through `configOverrides`. Keep the exact model and conversation binding on subsequent calls.
+For small checks, select a low-cost model and pass `effort: "low"` to `codex_exec`, `claude_exec`, `claude_resume`, or CLI-backed `antigravity_exec`. Keep the exact model and conversation binding on subsequent calls; the bridge persists and replays the initial CLI prefix contract automatically on resume and wakeup.
 
 ## Model and conversation evidence
 

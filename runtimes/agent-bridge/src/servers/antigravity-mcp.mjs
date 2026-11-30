@@ -3,7 +3,7 @@ import fs from "node:fs";
 import process from "node:process";
 import { McpStdioServer } from "../core/mcp-server.mjs";
 import { BridgeDatabase } from "../core/bridge-db.mjs";
-import { registerBridgeTools } from "../core/bridge-tools.mjs";
+import { registerBridgeTools, READ_ONLY_ANNOTATIONS } from "../core/bridge-tools.mjs";
 import { resolveBinary, runCommand } from "../core/process-runner.mjs";
 import {
   verifyModelMatch,
@@ -15,6 +15,7 @@ import {
   captureWorkRunExecution,
   nativeWorkRunCompletion,
 } from "../core/preflight.mjs";
+import { launchDetachedCliExecution } from "../core/async-cli-worker.mjs";
 
 const server = new McpStdioServer({
   name: "antigravity-mcp",
@@ -29,6 +30,16 @@ server.executionAdmission = {
   admit: () => bridgeDb.admitExecution(),
 };
 const defaultCaller = process.env.MCP_CALLER_AGENT || "codex";
+
+function isBlindIsolatedTask(taskRecord, execution = null) {
+  if (execution?.independentPacket) return true;
+  if (!taskRecord) return false;
+  return (
+    taskRecord.metadata?.isolationProfile === "blind" ||
+    ["blind_review", "blind_analysis"].includes(taskRecord.metadata?.taskKind) ||
+    Boolean(taskRecord.metadata?.workRunBinding?.independent)
+  );
+}
 
 /**
  * Check if `google-antigravity` Python SDK is available.
@@ -273,10 +284,15 @@ server.registerTool(
           description:
             "When true and completeTaskOnExit is false, bind the reported conversationId to an enabled agy_cli wakeup route for reactive follow-ups.",
         },
+        reuseWarmSession: {
+          type: "boolean",
+          description:
+            "Reuse an idle warm Antigravity conversation in the same cwd/model within the 5-minute cache TTL (blocked on blind tasks).",
+        },
         waitForCompletion: {
           type: "boolean",
           description:
-            "When routed via 'bridge', wait for the active Antigravity session to complete the task (default: false).",
+            "When routed via 'bridge', wait for the active Antigravity session to complete (default: false). When routed via 'cli', explicitly setting false launches detached async execution to preserve caller prompt cache (default: true).",
         },
         timeoutMs: {
           type: "number",
@@ -412,48 +428,148 @@ server.registerTool(
 
     const effectiveReqModel =
       requiredModel || taskRecord.required_model || null;
-    const effectiveConvId =
+    if (args.reuseWarmSession && isBlindIsolatedTask(taskRecord, execution)) {
+      throw new Error("Warm session reuse is prohibited on blind-isolated or independent tasks.");
+    }
+    const explicitConvId =
       args.conversationId ||
       taskRecord.bound_conversation_id ||
       taskRecord.required_conversation_id ||
       null;
+    const attemptId = `attempt-${crypto.randomUUID().slice(0, 12)}`;
+    const warmHit =
+      !explicitConvId && args.reuseWarmSession
+        ? bridgeDb.findWarmReusableSession({
+            agent: "antigravity",
+            cwd,
+            model: effectiveReqModel,
+            excludeTaskId: taskRecord.id,
+            reserveForTaskId: taskRecord.id,
+            attemptId,
+            customAliases,
+          })
+        : null;
+    const effectiveConvId = explicitConvId || warmHit?.sessionId || null;
 
     // 3. Try CLI (`agy`) if requested or auto
     if (backend === "cli" || backend === "auto") {
       const agyBin = resolveBinary("agy", "AGY_BIN");
       if (agyBin) {
+        const existingPrefix = effectiveConvId
+          ? bridgeDb.resolveSessionPrefixContract({
+              taskId: taskRecord.id,
+              agent: "antigravity",
+              sessionId: effectiveConvId,
+            }) || warmHit?.prefixContract || null
+          : null;
+        const effectiveDeliveryMode =
+          args.deliveryMode ||
+          taskRecord?.metadata?.deliveryMode ||
+          existingPrefix?.deliveryMode ||
+          preflight.deliveryMode;
+        const effectiveSandbox =
+          args.sandbox !== undefined
+            ? args.sandbox !== false
+            : existingPrefix?.sandbox !== false;
+        const effectiveEffort = args.effort ?? existingPrefix?.effort ?? null;
+        const finalReadRoots =
+          args.readRoots ||
+          (effectiveReadRoots.length > 0 ? effectiveReadRoots : existingPrefix?.readRoots || []);
+        const finalWriteRoots =
+          args.writeRoots ||
+          (effectiveWriteRoots.length > 0 ? effectiveWriteRoots : existingPrefix?.writeRoots || []);
+        const finalForbidden =
+          args.forbiddenOperations ||
+          (preflight.consolidatedPermissionChecklist.forbiddenOperations?.length > 0
+            ? preflight.consolidatedPermissionChecklist.forbiddenOperations
+            : existingPrefix?.forbiddenOperations || []);
+
+        const prefixContract = {
+          model: effectiveReqModel,
+          effort: effectiveEffort,
+          sandbox: effectiveSandbox,
+          cwd,
+          deliveryMode: effectiveDeliveryMode,
+          readRoots: finalReadRoots,
+          writeRoots: finalWriteRoots,
+          forbiddenOperations: finalForbidden,
+        };
+
         bridgeDb.claimTask({
           taskId: taskRecord.id,
           agent: "antigravity",
           conversationId: effectiveConvId,
+        });
+        bridgeDb.recordSessionPrefixContract({
+          taskId: taskRecord.id,
+          agent: "antigravity",
+          sessionId: effectiveConvId,
+          contract: prefixContract,
         });
 
         const cliArgs = buildAgyCliArgs({
           prompt: args.prompt,
           model: effectiveReqModel,
           conversationId: effectiveConvId,
-          effort: args.effort || null,
-          sandbox: args.sandbox !== false,
+          effort: effectiveEffort,
+          sandbox: effectiveSandbox,
           cwd,
-          deliveryMode: preflight.deliveryMode,
-          readRoots: effectiveReadRoots,
-          writeRoots: effectiveWriteRoots,
-          forbiddenOperations:
-            preflight.consolidatedPermissionChecklist.forbiddenOperations,
+          deliveryMode: effectiveDeliveryMode,
+          readRoots: finalReadRoots,
+          writeRoots: finalWriteRoots,
+          forbiddenOperations: finalForbidden,
         });
 
-        const cliRes = await runCommand({
-          command: agyBin,
-          args: cliArgs,
-          cwd,
-          timeoutMs,
-        });
+        const cacheReuse = {
+          resumed: Boolean(effectiveConvId),
+          reusedWarmSession: Boolean(warmHit?.sessionId),
+          sessionId: effectiveConvId,
+          ...(warmHit ? { idleMs: warmHit.ageMs } : {}),
+        };
+
+        if (args.waitForCompletion === false && !execution) {
+          return launchDetachedCliExecution({
+            dbPath: bridgeDb.dbPath,
+            agent: "antigravity",
+            callerAgent: caller,
+            taskId: taskRecord.id,
+            attemptId,
+            command: agyBin,
+            cliArgs,
+            cwd,
+            prompt: args.prompt,
+            timeoutMs,
+            resumeSessionId: effectiveConvId,
+            requiredModel: effectiveReqModel,
+            effectiveModel: effectiveReqModel,
+            strictModel,
+            customAliases,
+            captureCommandEvidence: args.captureCommandEvidence === true,
+            completeTaskOnExit: Boolean(args.completeTaskOnExit),
+            autoWakeup: args.autoWakeup === true,
+            prefixContract,
+            binding: taskRecord.binding,
+            cacheReuse,
+          });
+        }
+
+        let cliRes;
+        try {
+          cliRes = await runCommand({
+            command: agyBin,
+            args: cliArgs,
+            cwd,
+            timeoutMs,
+          });
+        } finally {
+          bridgeDb.clearTaskInFlightSession({ taskId: taskRecord.id, attemptId });
+        }
 
         const runtimeMeta = parseCliRuntimeMetadata(cliRes.stdout, cliRes.stderr, {
           captureCommandEvidence: args.captureCommandEvidence === true,
         });
         const actualModel = runtimeMeta.actualModel || null;
-        const actualConvId = runtimeMeta.conversationId || null;
+        const actualConvId = runtimeMeta.conversationId || effectiveConvId || null;
 
         if (runtimeMeta.deniedActions.length || (runtimeMeta.terminalStatus && runtimeMeta.terminalStatus !== "SUCCESS")) {
           const errorCode = runtimeMeta.deniedActions.length ? "CLI_PERMISSION_DENIED" : "CLI_TURN_FAILED";
@@ -541,11 +657,17 @@ server.registerTool(
             modelSource: runtimeMeta.modelVerifiedBy || "cli_flag",
             strictModel: false,
           });
+          bridgeDb.recordSessionPrefixContract({
+            taskId: taskRecord.id,
+            agent: "antigravity",
+            sessionId: actualConvId,
+            contract: prefixContract,
+          });
 
           bridgeDb.recordSession({
             agent: "antigravity",
             externalSessionId: actualConvId,
-            model: actualModel || null,
+            model: actualModel || effectiveReqModel || null,
             cwd,
             lastPrompt: args.prompt,
             lastResponse: runtimeMeta.responseText || cliRes.stdout,
@@ -559,6 +681,7 @@ server.registerTool(
                   targetSessionId: actualConvId,
                   driver: "agy_cli",
                   model: actualModel || null,
+                  effort: effectiveEffort || null,
                   cwd,
                   enabled: true,
                 })
@@ -608,6 +731,8 @@ server.registerTool(
             },
             lease: bridgeDb.getTaskLease(taskRecord.id),
             ...(wakeupRoute ? { wakeupRoute } : {}),
+            ...(runtimeMeta.cacheUsage ? { usage: runtimeMeta.cacheUsage } : {}),
+            cacheReuse: { ...cacheReuse, sessionId: actualConvId },
             response: runtimeMeta.responseText || cliRes.stdout,
             durationMs: cliRes.durationMs,
           };
@@ -1087,6 +1212,7 @@ server.registerTool(
   {
     name: "antigravity_status",
     description: "Check Antigravity CLI/SDK/app availability, cursor, and active tasks/inbox.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       additionalProperties: false,

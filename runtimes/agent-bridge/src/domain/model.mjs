@@ -45,6 +45,7 @@ export const EFFORT_TIERS = Object.freeze([
   "medium",
   "high",
   "xhigh",
+  "max",
   "pro_max",
 ]);
 export const RISK_LEVELS = Object.freeze(["L0", "L1", "L2", "L3", "L4"]);

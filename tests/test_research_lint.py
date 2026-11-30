@@ -267,6 +267,58 @@ class ResearchLintTests(unittest.TestCase):
         self.assertIn("Sol(high", msgs)
         self.assertIn("8.0 MiB", msgs)
 
+    def test_mcp_001_detects_duplicate_non_exec_only_profiles_and_caller_mismatch(self):
+        (self.project / ".codex").mkdir()
+        (self.project / ".codex" / "config.toml").write_text(
+            '[mcp_servers.antigravity_bridge]\n'
+            'command = "node"\n'
+            'args = ["antigravity-mcp.mjs"]\n'
+            '[mcp_servers.antigravity_bridge.env]\n'
+            'MCP_CALLER_AGENT = "claude-code"\n'
+            'BRIDGE_TOOL_PROFILE = "lead"\n\n'
+            '[mcp_servers.codex_bridge]\n'
+            'command = "node"\n'
+            'args = ["codex-mcp.mjs"]\n'
+            '[mcp_servers.codex_bridge.env]\n'
+            'MCP_CALLER_AGENT = "codex"\n'
+            'BRIDGE_TOOL_PROFILE = "full"\n',
+            encoding="utf-8",
+        )
+        rep = research_lint.lint_project(self.project, strict=True)
+        mcp_msgs = [f["message"] for f in rep["findings"] if f["rule"] == "MCP-001"]
+        self.assertTrue(any("MCP_CALLER_AGENT='claude-code'" in m for m in mcp_msgs), mcp_msgs)
+        self.assertTrue(any("duplicate shared bridge_* tool schemas" in m for m in mcp_msgs), mcp_msgs)
+
+    def test_mcp_001_accepts_single_unified_agent_bridge_and_warns_on_mixed_legacy(self):
+        (self.project / ".codex").mkdir()
+        cfg = self.project / ".codex" / "config.toml"
+        cfg.write_text(
+            '[mcp_servers.agent_bridge]\n'
+            'command = "node"\n'
+            'args = ["agent-bridge-mcp.mjs"]\n'
+            '[mcp_servers.agent_bridge.env]\n'
+            'MCP_CALLER_AGENT = "codex"\n'
+            'BRIDGE_TOOL_PROFILE = "compact"\n',
+            encoding="utf-8",
+        )
+        rep_clean = research_lint.lint_project(self.project, strict=True)
+        mcp_clean = [f for f in rep_clean["findings"] if f["rule"] == "MCP-001"]
+        self.assertEqual(mcp_clean, [], mcp_clean)
+
+        cfg.write_text(
+            cfg.read_text(encoding="utf-8")
+            + '\n[mcp_servers.codex_bridge]\n'
+            'command = "node"\n'
+            'args = ["codex-mcp.mjs"]\n'
+            '[mcp_servers.codex_bridge.env]\n'
+            'MCP_CALLER_AGENT = "codex"\n'
+            'BRIDGE_TOOL_PROFILE = "exec_only"\n',
+            encoding="utf-8",
+        )
+        rep_mixed = research_lint.lint_project(self.project, strict=True)
+        mcp_mixed = [f["message"] for f in rep_mixed["findings"] if f["rule"] == "MCP-001"]
+        self.assertTrue(any("Mixed unified V2 bridge" in m for m in mcp_mixed), mcp_mixed)
+
 
 if __name__ == "__main__":
     unittest.main()

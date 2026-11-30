@@ -13,6 +13,7 @@
     "test:domain": "node test/test-domain-engine.mjs",
     "test:workbench": "node test/test-workbench.mjs",
     "test:memory": "node test/test-research-memory-tools.mjs",
+    "start": "node src/servers/agent-bridge-mcp.mjs",
     "start:codex": "node src/servers/codex-mcp.mjs",
     "start:claude-code": "node src/servers/claude-code-mcp.mjs",
     "start:antigravity": "node src/servers/antigravity-mcp.mjs",

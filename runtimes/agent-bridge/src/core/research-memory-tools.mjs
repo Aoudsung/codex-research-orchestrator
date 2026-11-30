@@ -92,9 +92,20 @@ export function registerResearchMemoryTools(server, {
   const helper = [installed, workspacePkg, bundled, ...siblingCandidates].find(candidate => fs.existsSync(candidate)) || bundled;
   if (!fs.existsSync(helper)) throw new Error('Research memory Python helper is missing; install the project skill');
   const operations = mode === 'readonly' ? ['search', 'read'] : Object.keys(schemas);
+  const readOnlyOps = new Set(['search', 'read', 'context']);
   for (const operation of operations) {
-    server.registerTool({ name: `research_${operation}`, description: descriptions[operation],
-      inputSchema: { type: 'object', additionalProperties: false, ...schemas[operation] } }, args => {
+    const isReadOnly = readOnlyOps.has(operation);
+    server.registerTool({
+      name: `research_${operation}`,
+      description: descriptions[operation],
+      inputSchema: { type: 'object', additionalProperties: false, ...schemas[operation] },
+      annotations: {
+        readOnlyHint: isReadOnly,
+        destructiveHint: false,
+        idempotentHint: isReadOnly,
+        openWorldHint: false,
+      },
+    }, args => {
       const payload = { ...args };
       if (operation === 'record' && !payload.author) payload.author = caller;
       if (operation === 'read') {

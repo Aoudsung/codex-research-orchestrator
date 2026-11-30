@@ -9,7 +9,7 @@ Tier ranking: **`ChatGPT Web Pro` > (`GPT Astra` ≈ `Gemini Carbon`) > `Gemini 
 | Model / Tier | Session Lane | Primary Responsibility | Enforced Boundary |
 |---|---|---|---|
 | **ChatGPT Web `Pro`** (`pro_max`) | Designated ChatGPT Web project (standing bundle/repo auth; 15-min `Luna` status check) | Chief macro architect, SOTA framing, multi-layer structural derivations at unrestricted answer depth | No pasted diffs/ledgers in chat; **no SHA-256 verification ceremony** (`pack_pro_bundle.py`) |
-| **GPT `Astra`** (`high`/`xhigh`) | `Codex` CLI / subagent (`role` orthogonal to model/effort) | Mathematical/contract formalization, efficiency audits & independent `blind_review` (`formal_falsification`) | Never runs in Antigravity or PI |
+| **GPT `Astra`** (`xhigh`/`max`) | `Codex` CLI / subagent (`role` orthogonal to model/effort) | Mathematical/contract formalization, efficiency audits & independent `blind_review` (`formal_falsification`) | Never runs in Antigravity or PI |
 | **Gemini `Carbon`** (`high`) | **Pinned project PI session first** (`google-vertex`/`pi`); fallback to pinned `Antigravity` desktop conversation | Mechanism & architecture co-design, full-repo/log panoramic scans (`gemini_panoramic`) | **Never `blind_review`** (barred at intake); preserve pinned PI retry/compaction settings & max concurrency 1; map native IDs (`gemini-pro-orchestrator`) via `modelAliases` |
 | **Gemini `Argon`** (`medium`/`high`) / **`GPT-6.2 Sol`** | **Pinned PI `Argon` first** (or pinned/dedicated `Antigravity` fallback) / `Codex` (`Sol`) | Core implementation, real-benchmark baselines, remote server experimental validation | Coordinator (`codex` lead) never edits business code; 1 active writer per `writeRoots` (`WORK_LOCK`) |
 | **Kimi 3.1 Pro / DeepSeek V4.1 Flash** | Explicit project-rooted **PI** session (`.pi/sessions/`, `cwd=project`, `magpie` `auto/*`, `retries=0`) | Bounded data pipelines, structured coding submodules, evidence extraction | **Legacy `dyschop/*` banned**; never route GPT inside PI |
@@ -28,9 +28,9 @@ Tier ranking: **`ChatGPT Web Pro` > (`GPT Astra` ≈ `Gemini Carbon`) > `Gemini 
 |---|---|---|---|
 | **L0** | Read-only status, server GPU free-VRAM check, 15-min Web `Pro` check, search/export | `Luna` (`low`) / fast PI | Scoped `worker` or `exec_only` |
 | **L1** | Scoped coding & unified real-benchmark execution under locked spec | `Argon` / `6.2 Sol` (`medium`), `Kimi`/`DeepSeek` (`auto/*`) | Scoped `worker` |
-| **L2** | Core math-to-code, mechanism co-design, claim-bound ablations | `Carbon` / `6.2 Sol` / `Astra` (`high`) | `lead` / `worker` |
+| **L2** | Core math-to-code, mechanism co-design, claim-bound ablations | `Carbon` / `6.2 Sol` (`high`) / `Astra` (`xhigh`) | `lead` / `worker` |
 | **L3** | Independent `blind_review` (`formal_falsification`), `<5%` tail/leakage audit, Two-Patch triage | `Astra` (`xhigh`) | `lead` (`review` packet) |
-| **L4** | Structural impasse (`>=2` patches), first-principles macro redesign | `ChatGPT Web Pro` (`pro_max`) + `Carbon` / `Astra` (`xhigh`) | `pro_macro` / `gemini_panoramic` |
+| **L4** | Structural impasse (`>=2` patches), first-principles macro redesign | `ChatGPT Web Pro` (`pro_max`) + `Carbon` (`high`) / `Astra` (`max`) | `pro_macro` / `gemini_panoramic` |
 
 - **Two-Failure / Two-Patch Escalation (`engine.mjs` `jitGuidance`):** `>=2` validation failures or local patches freeze ad-hoc edits and escalate to `Astra`/`Carbon`/`Web Pro`.
 - **Three Session Lanes Guard (`intake.mjs` / `research_lint.py`):** Record `(taskId, model, channel, sessionId)`; keep `codex`, `antigravity`, and `.pi/sessions/` cleanly isolated.

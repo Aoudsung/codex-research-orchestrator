@@ -636,6 +636,21 @@ class SetupTests(unittest.TestCase):
         ag_json = json.loads((self.project / ".research-orchestrator/mcp/antigravity.json").read_text())["mcpServers"]
         self.assertEqual(ag_json["cro_codex"]["env"]["BRIDGE_TOOL_PROFILE"], "worker")
 
+    def test_connect_unified_generates_single_compact_agent_bridge_and_doctor_passes(self):
+        self.initialize()
+        out = self.run_cli("connect", "--client", "codex", "--unified", "--apply", "--node", str(self.node))
+        self.assertTrue(out["unified"])
+        codex_toml = tomllib.loads((self.project / ".codex/config.toml").read_text())["mcp_servers"]
+        self.assertEqual(list(codex_toml.keys()), ["cro_agent_bridge"])
+        entry = codex_toml["cro_agent_bridge"]
+        self.assertTrue(entry["args"][0].endswith("src/servers/agent-bridge-mcp.mjs"))
+        self.assertEqual(entry["env"]["BRIDGE_TOOL_PROFILE"], "compact")
+        self.assertEqual(entry["env"]["MCP_CALLER_AGENT"], "codex")
+
+        doc = self.run_cli("doctor", "--client", "codex", "--node", str(self.node))
+        self.assertTrue(doc["checks"]["configuration"]["selection_generated"])
+        self.assertTrue(doc["checks"]["configuration"]["selection_applied"])
+
 
 if __name__ == "__main__":
     unittest.main()

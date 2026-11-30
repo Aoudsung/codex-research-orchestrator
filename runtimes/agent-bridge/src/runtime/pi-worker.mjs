@@ -276,6 +276,42 @@ async function loadPiRuntime({ spec }) {
   };
 }
 
+export function buildPiSystemPrompt(spec, independent = false) {
+  return independent
+    ? INDEPENDENT_SYSTEM_PROMPT
+    : `Execute the assigned bridge task in ${spec.projectRoot} strictly within your readRoots/writeRoots. ` +
+        `Never execute local project code/tests or spawn other models. Begin final response with complete, partial, or blocked.`;
+}
+
+export function extractPriorUserText(messages = []) {
+  const chunks = [];
+  for (const m of messages || []) {
+    if (m?.role !== "user") continue;
+    if (typeof m.content === "string") {
+      chunks.push(m.content);
+    } else if (Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (typeof part?.text === "string") chunks.push(part.text);
+      }
+    }
+  }
+  return chunks.join("\n\n");
+}
+
+export function deduplicatePiContextBlocks(priorMessages = [], fileEntries = []) {
+  const priorUserText = extractPriorUserText(priorMessages);
+  const blocks = [];
+  for (const { rel, content } of fileEntries || []) {
+    const fullBlock = `Source: ${rel}\n${content}`;
+    if (priorUserText && priorUserText.includes(fullBlock)) {
+      blocks.push(`Source: ${rel} (unchanged since earlier turn in this session)`);
+    } else {
+      blocks.push(fullBlock);
+    }
+  }
+  return blocks;
+}
+
 /**
  * Execute one PI task cleanly inside a detached worker process.
  */
@@ -540,7 +576,6 @@ export async function executePiWorkerSpec(specPath) {
         appliedOverrides = {
           retry: { enabled: false, maxRetries: 0 },
           compaction: { enabled: false },
-          cacheWarming: "off",
           enableAnalytics: false,
           enableInstallTelemetry: false,
         };
@@ -568,6 +603,7 @@ export async function executePiWorkerSpec(specPath) {
           "Execution discipline: apply code changes incrementally per file/module using scoped_edit or scoped_write as soon as each file's edit is ready, rather than drafting whole-repository edits inside one reasoning turn."
         );
       }
+      const resolvedContextFileEntries = [];
       for (const rel of spec.contextFiles || []) {
         const abs = resolveSafeLocalPath(
           spec.projectRoot,
@@ -575,11 +611,12 @@ export async function executePiWorkerSpec(specPath) {
           spec.readRoots,
           spec.denyRoots
         );
-        contextParts.push(`Source: ${rel}\n${fs.readFileSync(abs, "utf8")}`);
+        resolvedContextFileEntries.push({
+          rel,
+          content: fs.readFileSync(abs, "utf8"),
+        });
       }
-      const sysPrompt = independent ? INDEPENDENT_SYSTEM_PROMPT : (
-        `Execute the assigned ${spec.actorAgent} task in ${spec.projectRoot} strictly within your readRoots/writeRoots. ` +
-        `Never execute local project code/tests or spawn other models. Begin final response with complete, partial, or blocked.`);
+      const sysPrompt = buildPiSystemPrompt(spec, independent);
 
       const extensions = { extensions: [], errors: [], runtime: extMod.createExtensionRuntime() };
       const loader = {
@@ -739,9 +776,14 @@ export async function executePiWorkerSpec(specPath) {
       };
 
       try {
+        const fileContextBlocks = deduplicatePiContextBlocks(
+          session.messages || [],
+          resolvedContextFileEntries
+        );
+        const allContextParts = [...contextParts, ...fileContextBlocks];
         const fullPrompt =
-          contextParts.length > 0
-            ? `${contextParts.join("\n\n")}\n\nTask delta:\n${prompt}`
+          allContextParts.length > 0
+            ? `${allContextParts.join("\n\n")}\n\nTask delta:\n${prompt}`
             : prompt;
         setStage("generation_execution");
         invocation.upstreamRequestAttempted = "unknown";

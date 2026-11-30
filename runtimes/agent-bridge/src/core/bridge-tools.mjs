@@ -45,6 +45,7 @@ import {
   registerCollaborationTools,
 } from "./collaboration-tools.mjs";
 import { registerWorkBoardTools } from "./work-board-tools.mjs";
+import { registerCompoundBridgeTools } from "./compound-tools.mjs";
 
 const AGENT_ENUM = ["antigravity", "codex", "claude-code", "all"];
 const PEER_AGENT_ENUM = ["antigravity", "codex", "claude-code"];
@@ -54,6 +55,8 @@ export const BRIDGE_TOOL_PROFILES = Object.freeze([
   "lead",
   "worker",
   "exec_only",
+  "compact",
+  "patch_worker",
 ]);
 
 export const WORKER_BRIDGE_TOOLS = Object.freeze([
@@ -68,6 +71,33 @@ export const WORKER_BRIDGE_TOOLS = Object.freeze([
   "bridge_handback",
   "bridge_collaborate",
   "bridge_work_board",
+]);
+
+export const READ_ONLY_ANNOTATIONS = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+});
+
+export const MUTATING_ANNOTATIONS = Object.freeze({
+  readOnlyHint: false,
+  destructiveHint: false,
+  openWorldHint: false,
+});
+
+const READ_ONLY_BRIDGE_TOOLS = new Set([
+  "bridge_read_messages",
+  "bridge_preflight_task",
+  "bridge_list_tasks",
+  "bridge_list_patches",
+  "bridge_get_patch",
+  "bridge_get_task_overview",
+  "bridge_poll_updates",
+  "bridge_get_context",
+  "bridge_status",
+  "bridge_read_card",
+  "bridge_watchdog_status",
 ]);
 
 export function resolveBridgeToolProfile(explicitProfile = null) {
@@ -90,12 +120,22 @@ export function resolveBridgeToolProfile(explicitProfile = null) {
 export function registerBridgeTools(
   server,
   bridgeDb,
-  { defaultCaller = "antigravity", defaultTarget = "codex", toolProfile = null, callerSessionId = null } = {}
+  {
+    defaultCaller = "antigravity",
+    explicitCaller = null,
+    defaultTarget = "codex",
+    toolProfile = null,
+    callerSessionId = null,
+    warmPool = null,
+    submitBackgroundTurn = null,
+  } = {}
 ) {
-  const callerAgent = process.env.MCP_CALLER_AGENT || defaultCaller;
+  const callerAgent = explicitCaller || process.env.MCP_CALLER_AGENT || defaultCaller;
   // Identity belongs to the MCP connection. Tool input is never an identity assertion.
-  const actorSessionId = callerSessionId || process.env.BRIDGE_CALLER_SESSION_ID ||
-    (callerAgent === "codex" ? process.env.CODEX_THREAD_ID : null) || null;
+  const actorSessionId = explicitCaller
+    ? callerSessionId || null
+    : callerSessionId || process.env.BRIDGE_CALLER_SESSION_ID ||
+      (callerAgent === "codex" ? process.env.CODEX_THREAD_ID : null) || null;
   const actor = { actorAgent: callerAgent, actorSessionId };
   const targetAgent = process.env.MCP_TARGET_AGENT || defaultTarget;
   const resolvedProfile = resolveBridgeToolProfile(toolProfile);
@@ -105,6 +145,15 @@ export function registerBridgeTools(
       registeredBridgeTools: [],
       researchMemoryMode: "none",
     };
+  }
+  if (resolvedProfile === "compact" || resolvedProfile === "patch_worker") {
+    return registerCompoundBridgeTools(server, bridgeDb, {
+      callerAgent,
+      actorSessionId,
+      toolProfile: resolvedProfile,
+      warmPool,
+      submitBackgroundTurn,
+    });
   }
 
   const researchMemoryMode = resolvedProfile === "worker" ? "readonly" : "full";
@@ -122,7 +171,10 @@ export function registerBridgeTools(
       return;
     }
     registeredBridgeTools.push(definition.name);
-    server.registerTool(definition, handler);
+    const defaultAnnotations = READ_ONLY_BRIDGE_TOOLS.has(definition.name)
+      ? READ_ONLY_ANNOTATIONS
+      : MUTATING_ANNOTATIONS;
+    server.registerTool({ annotations: defaultAnnotations, ...definition }, handler);
     return handler;
   };
 
@@ -1291,12 +1343,19 @@ export function registerBridgeTools(
       },
     },
     async (args) => {
+      const MAX_CACHE_SAFE_WAIT_MS = 240_000;
+      const rawTimeoutMs = args.timeoutMs ?? 30_000;
+      const effectiveTimeoutMs = Math.min(
+        Math.max(0, Number(rawTimeoutMs) || 0),
+        MAX_CACHE_SAFE_WAIT_MS
+      );
+      const cacheTtlCapped = Number(rawTimeoutMs) > MAX_CACHE_SAFE_WAIT_MS;
       const res = await bridgeDb.waitForDelivery({
         taskId: args.taskId || null,
         toAgent: args.toAgent || callerAgent,
         afterSeq: args.afterSeq ?? null,
         settleMs: args.settleMs ?? 2500,
-        timeoutMs: args.timeoutMs ?? 30_000,
+        timeoutMs: effectiveTimeoutMs,
         markMessagesRead: Boolean(args.markMessagesRead),
         deliverToHost: Boolean(args.deliverToHost),
         confirmDelivery: Boolean(args.confirmDelivery),
@@ -1305,10 +1364,12 @@ export function registerBridgeTools(
       return {
         ok: true,
         ...res,
+        ...(cacheTtlCapped ? { cacheTtlCapped: true } : {}),
         ...(!res.hasUpdates
           ? {
-              idleGuidance:
-                "No updates arrived within timeoutMs. Do NOT loop or busy-wait; persist receipt/checkpoint and end your turn so reactive wakeup or the next dispatch resumes work.",
+              idleGuidance: cacheTtlCapped
+                ? "Wait was capped at 240s to stay within the 300s prompt-cache TTL. Do NOT loop or busy-wait; persist receipt/checkpoint and end your turn so reactive wakeup resumes work."
+                : "No updates arrived within timeoutMs. Do NOT loop or busy-wait; persist receipt/checkpoint and end your turn so reactive wakeup or the next dispatch resumes work.",
             }
           : {}),
       };

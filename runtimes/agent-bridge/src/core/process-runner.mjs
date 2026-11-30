@@ -14,6 +14,7 @@ const EXTRA_SEARCH_DIRS = [
   path.join(HOME, ".npm-global", "bin"),
   path.join(HOME, ".cargo", "bin"),
   "/Applications/Antigravity.app/Contents/Resources/app/bin",
+  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS",
   "/Applications/Claude.app/Contents/MacOS",
 ];
 

@@ -197,6 +197,16 @@ export async function runSuperagentDaemonLoop(dbPath = resolveBridgeDbPath()) {
     }
   };
 
+  if (!fs.existsSync(resolvedDbPath)) {
+    process.exit(0);
+  }
+  let bootDbIno = null;
+  try {
+    bootDbIno = fs.statSync(resolvedDbPath).ino;
+  } catch {
+    process.exit(0);
+  }
+
   writeState();
 
   const bridgeDb = new BridgeDatabase(resolvedDbPath);
@@ -352,19 +362,29 @@ export async function runSuperagentDaemonLoop(dbPath = resolveBridgeDbPath()) {
   let fsWatcher = null;
   let controlsWatcher = null;
 
-  const cleanup = async () => {
-    await pump.stop();
-    try {
-      fsWatcher?.close();
-    } catch {}
-    try {
-      controlsWatcher?.close();
-    } catch {}
-    routerService.stop();
-    watchdogService.stop();
-    effectsHealth.release();
-    daemonHealth.release();
-    process.exit(0);
+  let cleaningUp = false;
+  const scheduleCleanup = () => {
+    if (cleaningUp) return;
+    cleaningUp = true;
+    setImmediate(async () => {
+      try {
+        await pump.stop();
+      } catch {}
+      try {
+        fsWatcher?.close();
+      } catch {}
+      try {
+        controlsWatcher?.close();
+      } catch {}
+      try {
+        routerService.stop();
+        watchdogService.stop();
+        effectsHealth.release();
+        daemonHealth.release();
+        bridgeDb.db?.close?.();
+      } catch {}
+      process.exit(0);
+    });
   };
 
   const pump = new PassesPump({
@@ -373,8 +393,15 @@ export async function runSuperagentDaemonLoop(dbPath = resolveBridgeDbPath()) {
       {
         name: "hot_reload_check",
         run: () => {
-          if (!fs.existsSync(resolvedDbPath)) {
-            return cleanup();
+          try {
+            const st = fs.statSync(resolvedDbPath);
+            if (bootDbIno !== null && st.ino !== bootDbIno) {
+              scheduleCleanup();
+              return;
+            }
+          } catch {
+            scheduleCleanup();
+            return;
           }
           const latestMtime = getMaxSourceMtimeMs();
           if (latestMtime > bootMtimeMs + 1) {
@@ -496,8 +523,8 @@ export async function runSuperagentDaemonLoop(dbPath = resolveBridgeDbPath()) {
     }
   }
 
-  process.on("SIGTERM", cleanup);
-  process.on("SIGINT", cleanup);
+  process.on("SIGTERM", () => scheduleCleanup(false));
+  process.on("SIGINT", () => scheduleCleanup(false));
 
   routerService.syncOnce({ force: true });
   await pump.start();

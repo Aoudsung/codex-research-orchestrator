@@ -2,6 +2,8 @@ import * as workflow from './task-workflow.mjs';
 import { startWorkRun, assertWorkRunTaskReady, workRunOverview } from './work-run.mjs';
 import * as memberTransport from "./member-transport.mjs";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { beginDeliveryMetadata, deliveryAttempts, deliveryState, finishDeliveryMetadata,
   notificationEnvelope, retryDue } from "../core/wakeup-policy.mjs";
 import {
@@ -1367,7 +1369,12 @@ export class BridgeEngine {
     delete enrichedMeta.bridgeDelivery;
     delete enrichedMeta.memberEnvelope;
 
-    if (resolvedTaskId && fromAgent && !crossSessionWorkflow) {
+    if (
+      resolvedTaskId &&
+      fromAgent &&
+      !crossSessionWorkflow &&
+      !(fromAgent === resolvedToAgent && enrichedMeta.asyncCliWorker)
+    ) {
       this.repos.markPriorTaskMessagesProcessed({
         taskId: resolvedTaskId,
         toAgent: fromAgent,
@@ -2892,6 +2899,314 @@ export class BridgeEngine {
 
   listSessions(agent = null, limit = 20) {
     return this.repos.listSessions(agent, limit);
+  }
+
+  recordSessionPrefixContract({
+    taskId = null,
+    agent,
+    sessionId = null,
+    contract = {},
+  } = {}) {
+    if (!agent || !contract || typeof contract !== "object") return null;
+    const cleaned = JSON.parse(JSON.stringify(contract));
+    return this.repos.atomic(() => {
+      const targets = [];
+      if (taskId) {
+        const direct = this.repos.getTask(taskId);
+        if (direct) targets.push(direct);
+      } else if (sessionId) {
+        for (const t of this.repos.listTasks({ assignedTo: agent, limit: 200 })) {
+          if (
+            t.bound_conversation_id === sessionId ||
+            t.session_id === sessionId ||
+            t.required_conversation_id === sessionId
+          ) {
+            targets.push(t);
+          }
+        }
+      }
+      let mergedContract = null;
+      const now = this._nowIso();
+      for (const task of targets) {
+        const prevMap = task.metadata?.sessionPrefixContract || {};
+        const prevAgent = prevMap[agent] || {};
+        const nextAgent = {
+          ...prevAgent,
+          ...cleaned,
+          ...(sessionId ? { sessionId } : {}),
+        };
+        const nextMeta = {
+          ...(task.metadata || {}),
+          sessionPrefixContract: {
+            ...prevMap,
+            [agent]: nextAgent,
+          },
+        };
+        this.repos.putTask({
+          ...task,
+          metadata: nextMeta,
+          updated_at: now,
+        });
+        if (!mergedContract) mergedContract = nextAgent;
+      }
+      return mergedContract ? JSON.parse(JSON.stringify(mergedContract)) : null;
+    });
+  }
+
+  resolveSessionPrefixContract({
+    taskId = null,
+    agent,
+    sessionId = null,
+  } = {}) {
+    if (!agent) return null;
+    if (taskId) {
+      const t = this.repos.getTask(taskId);
+      const saved = t?.metadata?.sessionPrefixContract?.[agent];
+      if (
+        saved &&
+        typeof saved === "object" &&
+        (!sessionId || !saved.sessionId || saved.sessionId === sessionId)
+      ) {
+        return JSON.parse(JSON.stringify(saved));
+      }
+    }
+    if (sessionId) {
+      const candidates = this.repos
+        .listTasks({ assignedTo: agent, limit: 5000 })
+        .filter(
+          (t) =>
+            t.bound_conversation_id === sessionId ||
+            t.session_id === sessionId ||
+            t.required_conversation_id === sessionId ||
+            t.metadata?.sessionPrefixContract?.[agent]?.sessionId === sessionId
+        )
+        .sort((a, b) =>
+          String(b.updated_at || "").localeCompare(String(a.updated_at || ""))
+        );
+      for (const t of candidates) {
+        const saved = t?.metadata?.sessionPrefixContract?.[agent];
+        if (
+          saved &&
+          typeof saved === "object" &&
+          (!saved.sessionId || saved.sessionId === sessionId)
+        ) {
+          return JSON.parse(JSON.stringify(saved));
+        }
+      }
+    }
+    return null;
+  }
+
+  setTaskInFlightSession({
+    taskId,
+    sessionId = null,
+    attemptId = null,
+  } = {}) {
+    if (!taskId) return null;
+    return this.repos.atomic(() => {
+      const task = this.repos.getTask(taskId);
+      if (!task) return null;
+      const existingInFlight = task.metadata?.inFlightSessionId || null;
+      const existingAttempt = task.metadata?.inFlightAttemptId || null;
+      if (
+        existingInFlight &&
+        sessionId &&
+        existingAttempt &&
+        attemptId &&
+        existingAttempt !== attemptId
+      ) {
+        throw new BridgeUserError(
+          REASONS.CONVERSATION_MISMATCH,
+          `Task '${taskId}' already has an in-flight execution on session '${existingInFlight}'.`
+        );
+      }
+      const nextMeta = { ...(task.metadata || {}) };
+      if (sessionId) {
+        nextMeta.inFlightSessionId = sessionId;
+        nextMeta.inFlightAttemptId = attemptId || crypto.randomUUID();
+      } else {
+        delete nextMeta.inFlightSessionId;
+        delete nextMeta.inFlightAttemptId;
+      }
+      this.repos.putTask({
+        ...task,
+        metadata: nextMeta,
+        updated_at: this._nowIso(),
+      });
+      return nextMeta.inFlightAttemptId || null;
+    });
+  }
+
+  clearTaskInFlightSession({ taskId, attemptId = null } = {}) {
+    if (!taskId) return false;
+    return this.repos.atomic(() => {
+      const task = this.repos.getTask(taskId);
+      if (!task || !task.metadata?.inFlightSessionId) return false;
+      if (
+        attemptId &&
+        task.metadata?.inFlightAttemptId &&
+        task.metadata.inFlightAttemptId !== attemptId
+      ) {
+        return false;
+      }
+      const nextMeta = { ...(task.metadata || {}) };
+      delete nextMeta.inFlightSessionId;
+      delete nextMeta.inFlightAttemptId;
+      this.repos.putTask({
+        ...task,
+        metadata: nextMeta,
+        updated_at: this._nowIso(),
+      });
+      return true;
+    });
+  }
+
+  findWarmReusableSession({
+    agent,
+    cwd = "",
+    model = null,
+    sandbox = null,
+    deliveryMode = null,
+    isolationMode = null,
+    maxIdleMs = 270_000,
+    excludeTaskId = null,
+    customAliases = null,
+    reserveForTaskId = null,
+    attemptId = null,
+  } = {}) {
+    if (!agent) return null;
+    const normCwd = (v) => {
+      if (!v || typeof v !== "string") return "";
+      try {
+        return fs.realpathSync(v);
+      } catch {
+        return path.resolve(v);
+      }
+    };
+    const runLookup = () => {
+      const wantCwd = normCwd(cwd);
+      const sessions = this.repos
+        .listSessions(agent, 50)
+        .filter((s) => !String(s?.session_key || "").endsWith(":latest"))
+        .sort((a, b) =>
+          String(b.updated_at || "").localeCompare(String(a.updated_at || ""))
+        );
+      const tasks = this.repos.listTasks({ limit: 10000 });
+      const excludedSessions = new Set();
+      for (const t of tasks) {
+        const sids = [
+          t.bound_conversation_id,
+          t.session_id,
+          t.required_conversation_id,
+          t.metadata?.inFlightSessionId,
+        ].filter(Boolean);
+        if (sids.length === 0) continue;
+        const isTerminal = ["completed", "failed", "cancelled"].includes(t.status);
+        const hasOtherInFlight =
+          !isTerminal &&
+          Boolean(t.metadata?.inFlightSessionId) &&
+          (t.id !== excludeTaskId ||
+            (attemptId &&
+              t.metadata?.inFlightAttemptId &&
+              t.metadata.inFlightAttemptId !== attemptId));
+        const isActiveBusy =
+          !isTerminal &&
+          (hasOtherInFlight || (t.id !== excludeTaskId && t.phase === "in_progress"));
+        const isIsolated =
+          isBlindIsolated(t) ||
+          t.metadata?.isolationProfile === "blind" ||
+          ["blind_review", "blind_analysis"].includes(t.metadata?.taskKind) ||
+          Boolean(t.metadata?.workRunBinding?.independent) ||
+          Boolean(
+            Array.isArray(t.metadata?.workRun?.steps) &&
+              t.metadata.workRun.steps.some((st) => st?.kind === "independent")
+          );
+        if (isActiveBusy || isIsolated) {
+          for (const sid of sids) excludedSessions.add(sid);
+        }
+      }
+
+      const nowMs = Date.now();
+      const seen = new Set();
+      for (const s of sessions) {
+        const sid = s?.external_session_id;
+        if (!sid || seen.has(sid) || excludedSessions.has(sid)) continue;
+        seen.add(sid);
+        const updatedMs = Date.parse(s.updated_at || "");
+        if (!Number.isFinite(updatedMs)) continue;
+        const ageMs = nowMs - updatedMs;
+        if (ageMs < 0 || ageMs > maxIdleMs) continue;
+        if (wantCwd && normCwd(s.cwd) !== wantCwd) continue;
+        const prefixContract = this.resolveSessionPrefixContract({
+          agent,
+          sessionId: sid,
+        });
+        const sessionModel = s.model || prefixContract?.model || null;
+        if (
+          model &&
+          (!sessionModel || !areModelsEquivalent(model, sessionModel, customAliases))
+        ) {
+          continue;
+        }
+        if (
+          sandbox !== null &&
+          sandbox !== undefined &&
+          prefixContract?.sandbox !== undefined &&
+          prefixContract.sandbox !== sandbox
+        ) {
+          continue;
+        }
+        if (
+          deliveryMode &&
+          prefixContract?.deliveryMode &&
+          prefixContract.deliveryMode !== deliveryMode
+        ) {
+          continue;
+        }
+        if (
+          isolationMode &&
+          prefixContract?.isolationMode &&
+          prefixContract.isolationMode !== isolationMode
+        ) {
+          continue;
+        }
+        const resolvedAttemptId = attemptId || crypto.randomUUID();
+        if (reserveForTaskId) {
+          const reserveTask = this.repos.getTask(reserveForTaskId);
+          if (reserveTask) {
+            if (
+              reserveTask.metadata?.inFlightSessionId &&
+              reserveTask.metadata?.inFlightAttemptId &&
+              reserveTask.metadata.inFlightAttemptId !== resolvedAttemptId
+            ) {
+              throw new BridgeUserError(
+                REASONS.CONVERSATION_MISMATCH,
+                `Task '${reserveForTaskId}' already has an active in-flight session '${reserveTask.metadata.inFlightSessionId}'.`
+              );
+            }
+            this.repos.putTask({
+              ...reserveTask,
+              metadata: {
+                ...(reserveTask.metadata || {}),
+                inFlightSessionId: sid,
+                inFlightAttemptId: resolvedAttemptId,
+              },
+              updated_at: this._nowIso(),
+            });
+          }
+        }
+        return {
+          sessionId: sid,
+          model: sessionModel,
+          cwd: s.cwd || "",
+          ageMs,
+          attemptId: reserveForTaskId ? resolvedAttemptId : null,
+          prefixContract,
+        };
+      }
+      return null;
+    };
+    return reserveForTaskId ? this.repos.atomic(runLookup) : runLookup();
   }
 
   // ===========================================================================

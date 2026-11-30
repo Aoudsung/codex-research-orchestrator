@@ -354,11 +354,12 @@ def _check_git(project: Path, findings: list[dict], checked: list[str]) -> None:
 def _check_mcp(project: Path, controls_text: str, findings: list[dict], checked: list[str]) -> None:
     claude_disabled = _controls_claude_disabled(controls_text)
     candidates = (
-        ("toml", project / ".codex" / "config.toml", ".codex/config.toml"),
-        ("json", project / ".mcp.json", ".mcp.json"),
-        ("json", project / ".agents" / "mcp_config.json", ".agents/mcp_config.json"),
+        ("toml", "codex", project / ".codex" / "config.toml", ".codex/config.toml"),
+        ("json", "claude-code", project / ".mcp.json", ".mcp.json"),
+        ("json", "antigravity", project / ".agents" / "mcp_config.json", ".agents/mcp_config.json"),
     )
-    for kind, cfg, rel in candidates:
+    known_callers = {"codex", "claude-code", "antigravity"}
+    for kind, expected_client, cfg, rel in candidates:
         if not cfg.is_file() or cfg.is_symlink():
             continue
         checked.append(rel)
@@ -375,13 +376,17 @@ def _check_mcp(project: Path, controls_text: str, findings: list[dict], checked:
             continue
 
         bridge_entries = []
+        unified_entries = []
+        legacy_entries = []
         for name, entry in servers.items():
             if not isinstance(entry, dict):
                 continue
             low_name = str(name).lower()
             env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
             args_str = " ".join(str(a) for a in (entry.get("args") or []))
-            is_claude = "claude" in low_name or "claude-code-mcp" in args_str.lower()
+            low_args = args_str.lower()
+            is_unified = ("agent-bridge-mcp" in low_args or low_name in ("agent_bridge", "cro_agent_bridge"))
+            is_claude = (not is_unified) and ("claude" in low_name or "claude-code-mcp" in low_args)
             if claude_disabled and is_claude:
                 findings.append(
                     _finding(
@@ -391,18 +396,63 @@ def _check_mcp(project: Path, controls_text: str, findings: list[dict], checked:
                         f"MCP server '{name}' registers Claude while controls disable Claude; remove disabled peer entries to shrink schema footprint.",
                     )
                 )
-            is_bridge = any(tok in low_name or tok in args_str.lower() for tok in ("cro_", "_bridge", "research_memory", "-mcp.mjs"))
+            is_bridge = is_unified or any(tok in low_name or tok in low_args for tok in ("cro_", "_bridge", "research_memory", "-mcp.mjs"))
             if is_bridge:
-                bridge_entries.append((name, env))
+                bridge_entries.append((name, env, is_unified))
+                if is_unified:
+                    unified_entries.append(name)
+                else:
+                    legacy_entries.append(name)
+                caller = str(env.get("MCP_CALLER_AGENT", "")).strip().lower()
+                if caller and caller in known_callers and caller != expected_client:
+                    findings.append(
+                        _finding(
+                            "MCP-001",
+                            "warning",
+                            rel,
+                            f"MCP server '{name}' sets MCP_CALLER_AGENT='{caller}' inside {expected_client} config '{rel}'; expected '{expected_client}'.",
+                            {"server": name, "caller": caller, "expected": expected_client},
+                        )
+                    )
 
-        if len(bridge_entries) >= 2 and all("BRIDGE_TOOL_PROFILE" not in env for _, env in bridge_entries):
+        if unified_entries and legacy_entries:
+            findings.append(
+                _finding(
+                    "MCP-001",
+                    "warning",
+                    rel,
+                    f"Mixed unified V2 bridge {unified_entries} and legacy bridge MCP servers {legacy_entries} are mounted together; remove legacy bridge entries to avoid duplicate schemas and extra processes.",
+                    {"unified": unified_entries, "legacy": legacy_entries},
+                )
+            )
+            continue
+
+        if len(unified_entries) == 1 and not legacy_entries:
+            continue
+
+        non_exec_only = [
+            n
+            for n, env, _ in bridge_entries
+            if str(env.get("BRIDGE_TOOL_PROFILE", "full")).strip().lower() != "exec_only"
+        ]
+        if len(bridge_entries) >= 2 and all("BRIDGE_TOOL_PROFILE" not in env for _, env, _ in bridge_entries):
             findings.append(
                 _finding(
                     "MCP-001",
                     "warning",
                     rel,
                     f"{len(bridge_entries)} bridge MCP servers configured without BRIDGE_TOOL_PROFILE schema deduplication.",
-                    {"servers": [n for n, _ in bridge_entries]},
+                    {"servers": [n for n, _, _ in bridge_entries]},
+                )
+            )
+        elif len(non_exec_only) >= 2:
+            findings.append(
+                _finding(
+                    "MCP-001",
+                    "warning",
+                    rel,
+                    f"{len(non_exec_only)} bridge MCP servers expose duplicate shared bridge_* tool schemas simultaneously; keep only one primary server as 'lead'/'worker' and set peer adapters to 'exec_only'.",
+                    {"servers": non_exec_only},
                 )
             )
 
@@ -808,7 +858,7 @@ def _check_collaboration_health(
                 if not rec_eff or not rec_mod:
                     continue
                 short_tok = "sol" if "sol" in rec_mod else ("astra" if "astra" in rec_mod else ("argon" if "argon" in rec_mod else ("carbon" if "carbon" in rec_mod else rec_mod)))
-                pat = re.compile(rf"\b{re.escape(short_tok)}\s*\(\s*(minimal|low|medium|high|xhigh)\b", re.IGNORECASE)
+                pat = re.compile(rf"\b{re.escape(short_tok)}\s*\(\s*(minimal|low|medium|high|xhigh|max)\b", re.IGNORECASE)
                 for m in pat.finditer(txt):
                     doc_eff = m.group(1).lower()
                     if doc_eff != rec_eff:

@@ -5,6 +5,7 @@ import {
   deliverViaCodexIpcSocket,
 } from "../core/codex-host-driver.mjs";
 import { deliverViaPeerCli } from "../core/peer-wakeup.mjs";
+import { buildCodexExecCliArgs } from "../core/preflight.mjs";
 import { messageCard } from "../domain/cards.mjs";
 import { ALLOWED_WAKEUP_DRIVERS_BY_AGENT, stanceWakeupGuidance } from "../domain/model.mjs";
 import { deliverViaClaudeDesktopInbox } from "../core/claude-desktop-wakeup.mjs";
@@ -309,11 +310,30 @@ delivered: true, maxSeq: claim.maxSeq, receipt: desktop.receipt,
 
     if (driver === "claude_cli" || driver === "agy_cli") {
       const expectedAgent = driver === "claude_cli" ? "claude-code" : "antigravity";
+      const savedPrefix =
+        engine.resolveSessionPrefixContract?.({
+          taskId,
+          agent: route.to_agent,
+          sessionId: route.target_session_id,
+        }) || null;
+      const derivedPrefix =
+        savedPrefix ||
+        (taskObj
+          ? {
+              deliveryMode: taskObj.metadata?.deliveryMode || "mcp_structured_patch",
+              sandbox: true,
+              cwd: route.cwd || taskObj.cwd || process.cwd(),
+              readRoots: taskObj.permissions?.readRoots || [],
+              writeRoots: taskObj.permissions?.writeRoots || [],
+              forbiddenOperations: taskObj.permissions?.forbiddenOperations || [],
+            }
+          : null);
       const peer = route.to_agent === expectedAgent
         ? await deliverViaPeerCli({
             agent: route.to_agent, targetSessionId: route.target_session_id, prompt,
             cwd: route.cwd || process.cwd(), model: route.model || undefined,
             effort: route.effort || undefined,
+            prefixContract: derivedPrefix,
           })
         : { ok: false, error: `Wakeup driver '${driver}' cannot target '${route.to_agent}'.` };
       const accepted = Boolean(peer.ok && peer.delivered && engine.validHostReceipt(peer.receipt, route));
@@ -540,10 +560,27 @@ delivered: true, maxSeq: claim.maxSeq, receipt: desktop.receipt,
       break;
     }
 
-    const codexArgs = ["exec", "resume", "--json", "--skip-git-repo-check"];
-    if (route.model) codexArgs.push("--model", route.model);
-    if (route.effort) codexArgs.push("-c", `model_reasoning_effort=${JSON.stringify(route.effort)}`);
-    codexArgs.push(route.target_session_id, "-");
+    const codexPrefix =
+      engine.resolveSessionPrefixContract?.({
+        taskId,
+        agent: "codex",
+        sessionId: route.target_session_id,
+      }) || null;
+    const codexArgs = buildCodexExecCliArgs({
+      isResume: true,
+      sessionId: route.target_session_id,
+      model: route.model || codexPrefix?.model || null,
+      sandbox:
+        codexPrefix?.sandbox ||
+        (taskObj?.metadata?.deliveryMode &&
+        taskObj.metadata.deliveryMode !== "direct"
+          ? "read-only"
+          : null),
+      effort: route.effort || codexPrefix?.effort || null,
+      configOverrides: codexPrefix?.configOverrides || [],
+      remoteUrl: codexPrefix?.remoteUrl || null,
+      skipGitRepoCheck: codexPrefix?.skipGitRepoCheck !== false,
+    });
     const res = await runCommand({
       command: codexBin,
       args: codexArgs,

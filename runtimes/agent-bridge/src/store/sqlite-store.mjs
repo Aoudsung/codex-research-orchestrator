@@ -5,6 +5,7 @@ import {
   PHASE_LABELS,
   isBlindIsolated,
   sha256Hex,
+  taskInWorkspace,
   verifyModelMatch,
 } from "../domain/model.mjs";
 import { createMandate } from "../domain/policy.mjs";
@@ -37,6 +38,7 @@ export class SqliteStore {
     this._txDepth = 0;
     this._savepointCounter = 0;
     this._afterCommitQueue = [];
+    this.db.function("bridge_in_workspace", (cwd, root) => Number(taskInWorkspace(cwd, root)));
     this._initSchema();
   }
 
@@ -836,6 +838,7 @@ export class SqliteStore {
   }
 
   listTasks({
+    cwd = null,
     assignedTo = null,
     fromAgent = null,
     status = null,
@@ -844,6 +847,10 @@ export class SqliteStore {
   } = {}) {
     const conditions = [];
     const params = [];
+    if (cwd) {
+      conditions.push("cwd IN (SELECT cwd FROM tasks GROUP BY cwd HAVING bridge_in_workspace(cwd, ?))");
+      params.push(cwd);
+    }
     if (assignedTo && assignedTo !== "*") {
       conditions.push(`assigned_to = ?`);
       params.push(assignedTo);

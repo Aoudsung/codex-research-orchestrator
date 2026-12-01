@@ -1,5 +1,17 @@
+import path from "node:path";
+import fs from "node:fs";
 import crypto from "node:crypto";
 import { CONSUMPTION_GRACE_MS, PROCESSING_LEASE_MS, deliveryState } from "../core/wakeup-policy.mjs";
+
+// Existing databases can contain both host aliases (such as /tmp) and physical paths.
+export function taskInWorkspace(cwd, workspace) {
+  if (!cwd) return false;
+  const resolve = directory => {
+    try { return fs.realpathSync(directory); } catch { return path.resolve(directory); }
+  };
+  const relative = path.relative(resolve(workspace), resolve(cwd));
+  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
 
 export const PHASE_LABELS = {
   waiting_external: "Waiting for external event",
@@ -602,6 +614,7 @@ export function attentionStage(
   health = null,
   { pendingDecisions = [], queuedEffects = [], stallAlert = null } = {}
 ) {
+  if (task?.metadata?.dispatchBlock && task.status === "blocked") return "lead/dispatch_blocked";
   const consecutiveFailures = Number(
     route?.consecutive_failures ?? route?.consecutiveFailures ?? 0
   );

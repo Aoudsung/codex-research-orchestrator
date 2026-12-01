@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import process from "node:process";
-import { McpStdioServer } from "../core/mcp-server.mjs";
+import { McpStdioServer, detectCallerAgent } from "../core/mcp-server.mjs";
 import { BridgeDatabase } from "../core/bridge-db.mjs";
 import { registerBridgeTools, READ_ONLY_ANNOTATIONS } from "../core/bridge-tools.mjs";
 import {
@@ -36,7 +36,7 @@ server.executionAdmission = {
   names: new Set(["codex_exec", "codex_resume", "codex_fork", "codex_review", "pi_exec", "bridge_plan_dispatch"]),
   admit: () => bridgeDb.admitExecution(),
 };
-const defaultCaller = process.env.MCP_CALLER_AGENT || "antigravity";
+const defaultCaller = detectCallerAgent(process.env, "antigravity");
 
 function isBlindIsolatedTask(taskRecord, execution = null) {
   if (execution?.independentPacket) return true;
@@ -161,7 +161,7 @@ server.registerTool(
     });
 
     const readiness = checkExecutionReadiness(taskRecord, "codex-cli", cwd);
-    if (!readiness.ok) return readiness;
+    if (!readiness.ok) return bridgeDb.engine.recordDispatchFailure(readiness.taskId, readiness);
     if (readiness.deliveryMode !== "direct" && args.sandbox && args.sandbox !== "read-only") throw new Error("Sandbox conflicts with the task delivery mode");
 
     if (!codexBin) {
@@ -516,7 +516,7 @@ server.registerTool(
     }
     const cwd = args.cwd || boundTask?.cwd || process.cwd();
     const readiness = checkExecutionReadiness(boundTask, "codex-cli", cwd);
-    if (!readiness.ok) return readiness;
+    if (!readiness.ok) return bridgeDb.engine.recordDispatchFailure(readiness.taskId, readiness);
 
     const targetSessionId =
       args.sessionId ||

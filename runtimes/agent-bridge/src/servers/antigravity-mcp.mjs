@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import process from "node:process";
-import { McpStdioServer } from "../core/mcp-server.mjs";
+import { McpStdioServer, detectCallerAgent } from "../core/mcp-server.mjs";
 import { BridgeDatabase } from "../core/bridge-db.mjs";
 import { registerBridgeTools, READ_ONLY_ANNOTATIONS } from "../core/bridge-tools.mjs";
 import { resolveBinary, runCommand } from "../core/process-runner.mjs";
@@ -29,7 +29,7 @@ server.executionAdmission = {
   names: new Set(["antigravity_exec", "pi_exec", "bridge_plan_dispatch"]),
   admit: () => bridgeDb.admitExecution(),
 };
-const defaultCaller = process.env.MCP_CALLER_AGENT || "codex";
+const defaultCaller = detectCallerAgent(process.env, "codex");
 
 function isBlindIsolatedTask(taskRecord, execution = null) {
   if (execution?.independentPacket) return true;
@@ -362,7 +362,7 @@ server.registerTool(
       };
     }
 
-    if (!preflight.ok) return { ok: false, errorCode: "PREFLIGHT_FAILED", preflight };
+    if (!preflight.ok) return bridgeDb.engine.recordDispatchFailure(taskRecord?.id, { ok: false, errorCode: "PREFLIGHT_FAILED", error: "Execution readiness checks failed", preflight });
     if (preflight.deliveryMode !== "direct" && args.sandbox === false) {
       return {
         ok: false,

@@ -40,6 +40,12 @@ python3 .agents/skills/codex-research-orchestrator/scripts/research_setup.py \
   connect --project . --client codex --unified --apply
 ```
 
+The unified connection owns the shared tools. In a host that also keeps provider-specific adapters, set their `MCP_CALLER_AGENT` to the host and their `BRIDGE_TOOL_PROFILE` to `exec_only`. This preserves provider execution commands and exposes one copy of the collaboration interface. Codex supplies the calling thread in the MCP request metadata. A host-bound CLI can also supply its own session in the process environment. After reloading the host, `bridge_status(action="summary")` reports the caller, whether the host session is bound, and the default workspace.
+
+On the compact interface, open an authorized workflow with `bridge_collaborate(action="open")`. Use `bridge_dispatch(action="create_task")` to prepare a scoped member task before the worker claims it. Read `bridge_status(action="task", taskId=...)` for the current owner, blocker and next action. Set `detail=true` for the full ledger. Task lists default to this workspace and its subdirectories. Set `cwd` to select another project or `allProjects=true` to inspect the shared database.
+
+A new dispatch starts a fresh conversation. Pass the original task or session ID to continue the same work. Explicit `reuseWarmSession=true` permits reuse of a compatible idle conversation for related work. When preflight blocks execution, fix the reported condition and retry the original task. A reply with `replyTo` returns to the sender. Record patch checks with `bridge_deliver(action="validate", taskId=..., patchId=..., passed=..., applied=...)`. Omitted results are recorded as unknown. To accept a work run, supply its current `runVersion` and the `requirementEvidence` for the delivered version.
+
 Legacy per-peer setup (generates separate `cro_<peer>` adapters with `lead`/`exec_only` deduplication):
 
 ```sh

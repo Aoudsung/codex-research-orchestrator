@@ -50,7 +50,9 @@ import {
 import { resolveBinary, runCommand } from "./process-runner.mjs";
 import {
   claimCollaborationSession,
-  createCollaborationHandler,
+  acceptDelivery,
+  taskProgress,
+  registerCollaborationTools,
 } from "./collaboration-tools.mjs";
 import {
   postWorkBoard,
@@ -167,6 +169,8 @@ export function registerCompoundBridgeTools(
     callerAgent = "antigravity",
     actorSessionId = null,
     toolProfile = "compact",
+    createBridgeTask,
+    clientWorkspace,
     warmPool = null,
     submitBackgroundTurn = null,
   } = {}
@@ -203,6 +207,8 @@ export function registerCompoundBridgeTools(
           subject: { type: "string" },
           content: { type: "string" },
           replyTo: { type: "string" },
+          eventId: { type: "string" },
+          toMemberId: { type: "string" },
           unreadOnly: { type: "boolean" },
           markAsRead: { type: "boolean" },
           afterSeq: { type: "number" },
@@ -236,9 +242,15 @@ export function registerCompoundBridgeTools(
         }
         case "send":
         case "reply": {
+          if (args.action === "reply" && !args.replyTo) throw new Error("reply requires replyTo");
+          if (!args.content?.trim()) throw new Error("Message content is required");
           const msg = bridgeDb.sendMessage({
+            ...actor,
+            runId: args.runId,
+            toMemberId: args.toMemberId,
+            eventId: args.eventId,
             fromAgent: args.fromAgent || callerAgent,
-            toAgent: args.toAgent || "codex",
+            toAgent: args.toAgent || null,
             taskId: args.taskId || null,
             subject: args.subject || "",
             content: args.content || "",
@@ -318,6 +330,15 @@ export function registerCompoundBridgeTools(
           stepId: { type: "string" },
           stepVersion: { type: "integer", minimum: 1 },
           patchId: { type: "string" },
+          patchIds: { type: "array", items: { type: "string" } },
+          applied: { type: "boolean" },
+          runVersion: { type: "integer", minimum: 1 },
+          requirementEvidence: { type: "array", items: { type: "object" } },
+          disposition: { type: "string", enum: ["complete", "partial"] },
+          openQuestions: { type: "array", items: { type: "string" } },
+          comparisonEvidence: { type: "object" },
+          counterexample: { type: "object" },
+          sourceRefs: { type: "array", items: { type: "string" } },
           artifactKind: { type: "string", enum: ["unified_diff", "baseline_copy"] },
           content: { type: "string" },
           summary: { type: "string" },
@@ -361,7 +382,7 @@ export function registerCompoundBridgeTools(
             taskId: args.taskId,
             patchId: args.patchId || undefined,
             fromAgent: callerAgent,
-            toAgent: args.toAgent || "codex",
+            toAgent: args.toAgent || null,
             model: args.model || null,
             conversationId: args.sessionId || actorSessionId || null,
             artifactKind: args.artifactKind || "unified_diff",
@@ -375,15 +396,18 @@ export function registerCompoundBridgeTools(
         case "list_patches":
           return { ok: true, ...bridgeDb.listPatches({ taskId: args.taskId }) };
         case "validate": {
+          const patchIds = [...new Set([...(args.patchIds || []), ...(args.patchId ? [args.patchId] : [])])];
+          if (!patchIds.length) throw new Error("Patch validation requires patchId or patchIds.");
           const val = bridgeDb.recordValidation({
             taskId: args.taskId,
-            patchId: args.patchId || null,
+            patchIds,
+            applied: args.applied ?? null,
             validatorAgent: callerAgent,
-            passed: args.passed !== false,
+            passed: args.passed ?? null,
             summary: args.summary || "",
-            commands: args.commands || [],
+            details: { commands: args.commands || [] },
           });
-          return { ok: true, validation: val };
+          return { ok: true, validation: val, patchIds, passed: args.passed ?? null, applied: args.applied ?? null };
         }
         case "receipt": {
           if (args.runId && args.stepId) {
@@ -412,30 +436,16 @@ export function registerCompoundBridgeTools(
           };
         }
         case "accept": {
-          if (args.runId) {
-            return {
-              ok: true,
-              result: submitWorkRunReceipt(bridgeDb.engine, {
-                ...args,
-                ...actor,
-                receiptId: args.eventId || crypto.randomUUID(),
-                outcome: "accept",
-              }),
-            };
+          const { action, ...payload } = args;
+          if (payload.runId && !payload.eventId) throw new Error("Run acceptance requires a stable eventId");
+          if (!payload.eventId) payload.eventId = crypto.randomUUID();
+          if (!payload.runId) {
+            payload.contractVersion ??= 1;
+            payload.ownerEpoch ??= 1;
+            payload.evidence ??= [];
+            payload.summary ??= "";
           }
-          return {
-            ok: true,
-            result: bridgeDb.acceptTaskDelivery({
-              taskId: args.taskId,
-              actorAgent: callerAgent,
-              eventId: args.eventId || crypto.randomUUID(),
-              contractVersion: args.contractVersion || 1,
-              ownerEpoch: args.ownerEpoch || 1,
-              deliveryReceiptId: args.deliveryReceiptId,
-              evidence: args.evidence || [],
-              summary: args.summary || "",
-            }),
-          };
+          return acceptDelivery(bridgeDb, actor, payload);
         }
         case "complete": {
           const updated = bridgeDb.completeTask({
@@ -496,7 +506,7 @@ export function registerCompoundBridgeTools(
         type: "object",
         additionalProperties: false,
         properties: {
-          action: { type: "string", enum: ["exec", "resume", "review", "fork", "plan_only"] },
+          action: { type: "string", enum: ["exec", "resume", "review", "fork", "plan_only", "create_task"] },
           target: { type: "string", enum: ["auto", "codex", "claude-code", "antigravity", "pi"] },
           prompt: { type: "string" },
           workload: { type: "string" },
@@ -530,13 +540,25 @@ export function registerCompoundBridgeTools(
     },
     async (args) => {
       const action = args.action || "exec";
+      if (action === "create_task") {
+        if (args.target === "pi") throw new Error("Use exec with target=pi for a PI executor task");
+        if (!args.prompt?.trim()) throw new Error("create_task requires a prompt");
+        return createBridgeTask({ ...args, requiredModel: args.requiredModel || args.model,
+          assignedTo: args.target === "auto" ? undefined : args.target,
+          autoWakeup: args.autoWakeup ?? false });
+      }
       const original = args.taskId ? bridgeDb.getTaskById(args.taskId) : null;
-      const cwd = args.cwd || original?.cwd || bridgeDb.resolveProjectRoot() || process.cwd();
+      if (original && args.target && args.target !== "auto" && action !== "plan_only" &&
+          args.target !== (original.metadata?.executor || original.assigned_to)) {
+        throw new Error("Dispatch target differs from the existing task owner");
+      }
+      const cwd = args.cwd || original?.cwd || clientWorkspace;
       const policy = loadCollaboratorPolicy(cwd);
       const customAliases = policy?.modelAliases || null;
 
       // Step A: Plan / Select when plan_only or target=auto
-      let selectedTarget = args.target && args.target !== "auto" ? args.target : null;
+      let selectedTarget = args.target && args.target !== "auto" ? args.target :
+        (original && action !== "plan_only" ? (original.metadata?.executor || original.assigned_to) : null);
       let selectedModel = args.model || args.requiredModel || original?.required_model || null;
       let selectedEffort = args.effort || original?.metadata?.effort || null;
       let dispatchPlan = null;
@@ -690,15 +712,6 @@ export function registerCompoundBridgeTools(
       }[selectedTarget];
       if (!binSpec) throw new Error(`Unsupported dispatch target '${selectedTarget}'`);
       const binary = resolveBinary(binSpec[0], binSpec[1]);
-      if (!binary) {
-        return {
-          ok: false,
-          errorCode: "CLI_UNAVAILABLE",
-          target: selectedTarget,
-          error: `CLI binary '${binSpec[0]}' not found on PATH or ${binSpec[1]}.`,
-        };
-      }
-
       const execution = captureWorkRunExecution(bridgeDb.engine, original, `${selectedTarget}-dispatch`, args.stepId);
       const blind = isBlindTask(original, execution, args);
       if (args.reuseWarmSession === true && blind) {
@@ -730,6 +743,12 @@ export function registerCompoundBridgeTools(
           },
         });
 
+      if (!binary) {
+        return bridgeDb.engine.recordDispatchFailure(taskRecord.id, {
+          ok: false, errorCode: "CLI_UNAVAILABLE", target: selectedTarget,
+          error: `CLI binary '${binSpec[0]}' not found on PATH or ${binSpec[1]}.`,
+        });
+      }
       const runtimeName =
         selectedTarget === "antigravity"
           ? "agy-cli"
@@ -737,7 +756,7 @@ export function registerCompoundBridgeTools(
             ? "claude-cli"
             : "codex-cli";
       const readiness = checkExecutionReadiness(taskRecord, runtimeName, cwd);
-      if (!readiness.ok) return readiness;
+      if (!readiness.ok) return bridgeDb.engine.recordDispatchFailure(taskRecord.id, readiness);
 
       const isolationMode = resolveWorkerIsolationMode({
         task: taskRecord,
@@ -761,7 +780,7 @@ export function registerCompoundBridgeTools(
       const allowWarmLookup =
         !blind &&
         action !== "fork" &&
-        args.reuseWarmSession !== false &&
+        args.reuseWarmSession === true &&
         !explicitSessionId;
       const requestedSandboxForWarm =
         selectedTarget === "antigravity"
@@ -1217,37 +1236,9 @@ export function registerCompoundBridgeTools(
   // =========================================================================
   // 4. bridge_collaborate (Boost / Swarm / Teamwork workflow state machine)
   // =========================================================================
-  const collabHandler = createCollaborationHandler(bridgeDb, actor);
-  addTool(
-    {
-      name: "bridge_collaborate",
-      description: "Manage Boost, Swarm, or Teamwork runs (open/plan/approve/start/bind/resume/status/brief).",
-      annotations: MUTATING_ANNOTATIONS,
-      inputSchema: {
-        type: "object",
-        additionalProperties: false,
-        required: ["action"],
-        properties: {
-          action: { type: "string", enum: ["open", "plan", "approve", "start", "bind", "resume", "status", "brief"] },
-          mode: { type: "string", enum: ["auto", "boost", "swarm", "teamwork"] },
-          taskId: { type: "string" },
-          stepId: { type: "string" },
-          eventId: { type: "string" },
-          objective: { type: "string" },
-          cwd: { type: "string" },
-          specification: { type: "object", additionalProperties: true },
-          approval: { type: "object", additionalProperties: true },
-          bindings: { type: "object", additionalProperties: true },
-          runVersion: { type: "integer", minimum: 1 },
-          memberId: { type: "string" },
-          memberTaskId: { type: "string" },
-          autoWakeup: { type: "boolean" },
-          wakeupDriver: { type: "string", enum: WAKEUP_DRIVERS },
-        },
-      },
-    },
-    (args) => collabHandler(args)
-  );
+  registerCollaborationTools((definition, handler) => {
+    addTool({ ...definition, annotations: MUTATING_ANNOTATIONS }, handler);
+  }, bridgeDb, actor, { open: createBridgeTask });
 
   // =========================================================================
   // 5. bridge_status (read-only overview, sessions, warm pool, watchdog, policy)
@@ -1269,6 +1260,8 @@ export function registerCompoundBridgeTools(
           agent: { type: "string", enum: ["antigravity", "codex", "claude-code"] },
           status: { type: "string" },
           cwd: { type: "string" },
+          detail: { type: "boolean" },
+          allProjects: { type: "boolean" },
           policy: { type: "object", additionalProperties: true },
           limit: { type: "integer", minimum: 1, maximum: 200 },
         },
@@ -1276,24 +1269,35 @@ export function registerCompoundBridgeTools(
     },
     async (args) => {
       const action = args.action || "summary";
-      const root = args.cwd || bridgeDb.resolveProjectRoot() || process.cwd();
+      const root = args.cwd || clientWorkspace;
       switch (action) {
         case "summary":
           return {
             ok: true,
             callerAgent,
+            sessionBound: Boolean(actorSessionId),
+            workspace: clientWorkspace,
+            toolProfile,
             ...bridgeDb.getSummaryStats(),
             pool: pool.getStats(),
           };
         case "task": {
-          const overview = bridgeDb.getTaskOverview(args.taskId, actor);
-          if (!overview) throw new Error(`Task not found: ${args.taskId}`);
-          return { ok: true, ...overview };
+          const task = bridgeDb.getTaskById(args.taskId);
+          if (!task) throw new Error(`Task not found: ${args.taskId}`);
+          const overview = bridgeDb.getTaskOverview(args.taskId, actor, { detail: Boolean(args.detail) });
+          const progress = taskProgress(bridgeDb.engine, task, overview.workRun);
+          return { ok: true, ...(args.detail && overview), taskId: task.id, title: task.title,
+            attentionStage: overview.attentionStage, ...progress,
+            ...(task.result && { resultPreview: String(task.result).slice(0, 240) }),
+            latestValidation: overview.latestValidation,
+            patchSummary: args.detail ? overview.patchSummary : { totalCount: overview.patchSummary.totalCount,
+              patches: overview.patchSummary.patches.slice(-1) } };
         }
         case "list_tasks":
           return {
             ok: true,
             tasks: bridgeDb.listTasks({
+              cwd: args.allProjects && !args.cwd ? null : root,
               assignedTo: args.agent || null,
               status: args.status || null,
               limit: args.limit || 50,

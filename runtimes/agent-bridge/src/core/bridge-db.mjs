@@ -96,6 +96,12 @@ export class BridgeDatabase {
   // Control, Policy & Cursor Sequence
   // ===========================================================================
 
+  getClientWorkspace() {
+    const localProject = path.basename(path.dirname(this.dbPath)) === ".agent-bridge"
+      ? path.dirname(path.dirname(this.dbPath)) : process.cwd();
+    return path.resolve(process.env.AGENT_BRIDGE_PROJECT || process.env.RESEARCH_MEMORY_PROJECT || localProject);
+  }
+
   resolveProjectRoot(explicitProjectRoot = null) {
     return resolveProjectRoot(explicitProjectRoot, this.dbPath);
   }
@@ -578,8 +584,8 @@ export class BridgeDatabase {
     return this.engine.recordValidation(args);
   }
 
-  getTaskOverview(taskId, actor) {
-    return this.engine.getTaskOverview(taskId, actor);
+  getTaskOverview(taskId, actor, options) {
+    return this.engine.getTaskOverview(taskId, actor, options);
   }
 
   // ===========================================================================

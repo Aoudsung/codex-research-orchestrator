@@ -1,4 +1,4 @@
-import { PHASE_LABELS, verifyModelMatch } from "./model.mjs";
+import { PHASE_LABELS, taskInWorkspace, verifyModelMatch } from "./model.mjs";
 
 function deepClone(val) {
   return val === undefined ? undefined : structuredClone(val);
@@ -110,6 +110,7 @@ export class MemoryRepositories {
   }
 
   listTasks({
+    cwd = null,
     assignedTo = null,
     fromAgent = null,
     status = null,
@@ -117,6 +118,7 @@ export class MemoryRepositories {
     limit = 50,
   } = {}) {
     let items = [...this._state.tasks.values()];
+    if (cwd) items = items.filter(task => taskInWorkspace(task.cwd, cwd));
     if (assignedTo && assignedTo !== "*") {
       items = items.filter((t) => t.assigned_to === assignedTo);
     }

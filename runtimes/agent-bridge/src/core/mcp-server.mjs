@@ -25,6 +25,16 @@ const FIELD_ALIAS_HINTS = {
   patch: "content",
 };
 
+export function detectCallerAgent(env = process.env, fallback = "antigravity") {
+  if (env.MCP_CALLER_AGENT && env.MCP_CALLER_AGENT.trim()) {
+    return env.MCP_CALLER_AGENT.trim();
+  }
+  if (env.CODEX_THREAD_ID) return "codex";
+  if (env.CLAUDECODE || env.CLAUDE_CODE_ENTRYPOINT) return "claude-code";
+  if (env.ANTIGRAVITY_LS_ADDRESS || env.ANTIGRAVITY_AGENTAPI_EXE) return "antigravity";
+  return fallback;
+}
+
 /**
  * Validate tool arguments strictly against a JSON Schema object.
  * Rejects unknown fields, missing required fields, and invalid enum values.
@@ -172,7 +182,7 @@ export class McpStdioServer {
   /**
    * Forward a single JSON-RPC request to a freshly spawned worker running the latest code on disk.
    */
-  async _delegateToFreshWorker(msg) {
+  async _delegateToFreshWorker(msg, callerSessionId = null) {
     const scriptPath = process.argv[1];
     return new Promise((resolve) => {
       let resolved = false;
@@ -184,7 +194,7 @@ export class McpStdioServer {
 
       const child = spawn(process.execPath, [scriptPath], {
         cwd: process.cwd(),
-        env: { ...process.env, MCP_ONE_SHOT_WORKER: "1" },
+        env: { ...process.env, MCP_ONE_SHOT_WORKER: "1", ...(callerSessionId && { BRIDGE_CALLER_SESSION_ID: callerSessionId }) },
         stdio: ["pipe", "pipe", "pipe"],
       });
 
@@ -642,7 +652,22 @@ export class McpStdioServer {
           }
 
           try {
-            const output = await entry.handler(toolArgs);
+            // Codex attaches its owning thread to the MCP request envelope, outside tool arguments.
+            const hostThread = params._meta?.threadId;
+            const sessionId = typeof hostThread === "string" &&
+              /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(hostThread) ? hostThread : null;
+            const bound = process.env.BRIDGE_CALLER_SESSION_ID || process.env.CODEX_THREAD_ID;
+            if (sessionId && detectCallerAgent() === "codex" && bound && bound !== sessionId) {
+              throw new Error("The MCP host thread differs from the configured caller session");
+            }
+            if (sessionId && ["codex-mcp", "claude-code-mcp", "antigravity-mcp"].includes(this.name) &&
+                detectCallerAgent() === "codex" && !bound &&
+                toolName.startsWith("bridge_") && process.argv[1]) {
+              const delegated = await this._delegateToFreshWorker(msg, sessionId);
+              this._send(delegated);
+              return;
+            }
+            const output = await entry.handler(toolArgs, sessionId);
             if (
               output &&
               typeof output === "object" &&
@@ -658,7 +683,7 @@ export class McpStdioServer {
                   : JSON.stringify(output, null, 2);
               result = {
                 content: [{ type: "text", text }],
-                isError: Boolean(isLogicalError && output.fatal),
+                isError: Boolean(isLogicalError),
               };
             }
           } catch (toolErr) {

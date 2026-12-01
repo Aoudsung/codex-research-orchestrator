@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import process from "node:process";
-import { McpStdioServer } from "../core/mcp-server.mjs";
+import { McpStdioServer, detectCallerAgent } from "../core/mcp-server.mjs";
 import { BridgeDatabase } from "../core/bridge-db.mjs";
 import { registerBridgeTools, READ_ONLY_ANNOTATIONS } from "../core/bridge-tools.mjs";
 import { resolveBinary, runCommand } from "../core/process-runner.mjs";
@@ -29,7 +29,7 @@ server.executionAdmission = {
   names: new Set(["claude_exec", "claude_resume", "claude_review", "pi_exec", "bridge_plan_dispatch"]),
   admit: () => bridgeDb.admitExecution(),
 };
-const defaultCaller = process.env.MCP_CALLER_AGENT || "antigravity";
+const defaultCaller = detectCallerAgent(process.env, "antigravity");
 
 function isBlindIsolatedTask(taskRecord, execution = null) {
   if (execution?.independentPacket) return true;
@@ -166,7 +166,7 @@ server.registerTool(
     });
 
     const readiness = checkExecutionReadiness(taskRecord, "claude-cli", cwd);
-    if (!readiness.ok) return readiness;
+    if (!readiness.ok) return bridgeDb.engine.recordDispatchFailure(readiness.taskId, readiness);
     if (readiness.deliveryMode !== "direct" && args.permissionMode && args.permissionMode !== "plan") throw new Error("Permission mode conflicts with the task delivery mode");
     if (readiness.deliveryMode !== "direct") args = { ...args, permissionMode: "plan" };
 
@@ -538,7 +538,7 @@ server.registerTool(
     }
     const cwd = args.cwd || boundTask?.cwd || process.cwd();
     const readiness = checkExecutionReadiness(boundTask, "claude-cli", cwd);
-    if (!readiness.ok) return readiness;
+    if (!readiness.ok) return bridgeDb.engine.recordDispatchFailure(readiness.taskId, readiness);
     if (readiness.deliveryMode !== "direct" && args.permissionMode && args.permissionMode !== "plan") throw new Error("Permission mode conflicts with the task delivery mode");
     const targetSessionId =
       args.sessionId ||

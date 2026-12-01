@@ -1,20 +1,12 @@
 #!/usr/bin/env node
 import process from "node:process";
-import { McpStdioServer } from "../core/mcp-server.mjs";
+import { McpStdioServer, detectCallerAgent } from "../core/mcp-server.mjs";
 import { BridgeDatabase, resolveBridgeDbPath } from "../core/bridge-db.mjs";
 import { registerBridgeTools } from "../core/bridge-tools.mjs";
 import { DaemonRpcClient } from "../core/daemon-client.mjs";
 import { WarmSessionPool } from "../runtime/warm-session-pool.mjs";
 
-export function detectCallerAgent(env = process.env) {
-  if (env.MCP_CALLER_AGENT && env.MCP_CALLER_AGENT.trim()) {
-    return env.MCP_CALLER_AGENT.trim();
-  }
-  if (env.CODEX_THREAD_ID) return "codex";
-  if (env.CLAUDECODE || env.CLAUDE_CODE_ENTRYPOINT) return "claude-code";
-  if (env.ANTIGRAVITY_LS_ADDRESS || env.ANTIGRAVITY_AGENTAPI_EXE) return "antigravity";
-  return "antigravity";
-}
+export { detectCallerAgent };
 
 const callerAgent = detectCallerAgent(process.env);
 const toolProfile = process.env.BRIDGE_TOOL_PROFILE || "compact";
@@ -41,40 +33,42 @@ server.executionAdmission = {
   admit: () => localDb.admitExecution(),
 };
 
-registerBridgeTools(server, localDb, {
-  defaultCaller: callerAgent,
-  toolProfile,
-  callerSessionId,
-  warmPool: localWarmPool,
-});
-
-if (useDaemon) {
-  const daemonClient = new DaemonRpcClient(dbPath);
-  for (const [toolName, entry] of server.tools.entries()) {
-    const fallbackHandler = entry.handler;
-    entry.handler = async (args) => {
-      try {
-        await daemonClient.ensureRunning();
-      } catch {
-        return fallbackHandler(args);
-      }
-      try {
-        return await daemonClient.request("tools/call", {
-          callerAgent,
-          callerSessionId,
-          toolProfile,
-          researchMemoryProject: process.env.RESEARCH_MEMORY_PROJECT || null,
-          name: toolName,
-          arguments: args,
-        });
-      } catch (err) {
-        if (err?.beforeRpcWrite || err?.code === -32001) {
-          return fallbackHandler(args);
-        }
-        throw err;
-      }
-    };
+const options = { defaultCaller: callerAgent, toolProfile, callerSessionId, warmPool: localWarmPool };
+registerBridgeTools(server, localDb, options);
+const daemonClient = useDaemon ? new DaemonRpcClient(dbPath) : null;
+let lastBoundRegistry = null;
+function localHandler(name, sessionId, fallbackHandler) {
+  if (sessionId === callerSessionId) return fallbackHandler;
+  if (lastBoundRegistry?.sessionId !== sessionId) {
+    const registry = new McpStdioServer({ name: "agent-bridge" });
+    registry.executionAdmission = server.executionAdmission;
+    registerBridgeTools(registry, localDb, { ...options, callerSessionId: sessionId });
+    lastBoundRegistry = { sessionId, tools: registry.tools };
   }
+  return lastBoundRegistry.tools.get(name).handler;
+}
+
+for (const [name, entry] of server.tools) {
+  const fallbackHandler = entry.handler;
+  entry.handler = async (args, hostThread) => {
+    const sessionId = callerSessionId || (callerAgent === "codex" ? hostThread : null);
+    const local = () => localHandler(name, sessionId, fallbackHandler)(args);
+    if (!daemonClient) return local();
+    try {
+      await daemonClient.ensureRunning();
+    } catch {
+      return local();
+    }
+    try {
+      return await daemonClient.request("tools/call", {
+        callerAgent, callerSessionId: sessionId, clientWorkspace: localDb.getClientWorkspace(), toolProfile,
+        researchMemoryProject: process.env.RESEARCH_MEMORY_PROJECT || null, name, arguments: args,
+      });
+    } catch (err) {
+      if (err?.beforeRpcWrite || err?.code === -32001) return local();
+      throw err;
+    }
+  };
 }
 
 process.on("exit", () => {

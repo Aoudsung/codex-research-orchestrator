@@ -2,8 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { collaborationSessionAttested, isCollaborationCommand, parseCollaborationIntent, prepareCollaboration } from "../domain/collaboration-playbook.mjs";
-import { changeWorkRun, isWorkRunLead, recordWorkBoardEntry, startWorkRun, validateCollaborationMemberScope, workRunOverview } from "../domain/work-run.mjs";
-import { collaborationWakeupDisabled, coordinatorBinding, notifyWorkBoardPost, workRunStepWakeup } from "../domain/member-transport.mjs";
+import { changeWorkRun, isWorkRunLead, recordWorkBoardEntry, startWorkRun, submitWorkRunReceipt, validateCollaborationMemberScope, workRunOverview } from "../domain/work-run.mjs";
+import { collaborationWakeupDisabled, coordinator, coordinatorBinding, notifyWorkBoardPost, workRunStepWakeup } from "../domain/member-transport.mjs";
 import { ALLOWED_WAKEUP_DRIVERS_BY_AGENT } from "../domain/model.mjs";
 import { resolveCodexIpcSocketPath } from "./codex-host-driver.mjs";
 
@@ -375,6 +375,48 @@ function nextRunAction(engine, run) {
   };
 }
 
+// Use the same transition decision as resume, without returning role briefs or the full run graph.
+function collaborationProgress(engine, task, run) {
+  if (!run?.collaboration) {
+    if (!task.metadata?.coordinationOnly) return null;
+    const intake = latest(engine, task, "collaboration_intake");
+    if (!intake) return null;
+    const plan = latest(engine, task, "collaboration_plan");
+    const approval = latest(engine, task, "collaboration_approve");
+    const pending = prepare(task, intake, plan?.specification, approval);
+    return { state: pending.state, nextAction: { action: pending.nextAction?.action || "inspect_plan", owner: task.from_agent } };
+  }
+  const root = engine.repos.getTask(run.taskId);
+  const lead = coordinator(root, run);
+  const next = nextRunAction(engine, run);
+  const steps = next.action === "provision_members" ? next.bindingNeeded : next.readySteps;
+  const nextAction = { action: next.action, owner: next.action === "continue_workers" ? "members" : next.action === "accept_or_revise" ? run.acceptor || lead.agent : lead.agent };
+  if (steps?.length) nextAction.steps = steps.map(({ stepId, memberId, version }) => ({ stepId, memberId, version }));
+  if (next.step) nextAction.stepId = next.step.stepId;
+  const lastEvent = engine.repos.listTaskEvents({ taskId: run.taskId, kind: "work_run_receipt", limit: 1 })[0];
+  const lastActivity = lastEvent && { outcome: lastEvent.payload.outcome, stepId: lastEvent.payload.stepId,
+    receiptId: lastEvent.logicalKey, at: lastEvent.createdAt };
+  return { state: run.status, runId: run.runId, runVersion: run.version, nextAction, lastActivity: lastActivity || null };
+}
+
+const phaseActions = { ready: "dispatch", pending_preflight: "check_preflight", cli_turn_ended: "inspect_delivery",
+  patch_delivered: "validate", awaiting_validation: "validate", awaiting_revision: "revise",
+  awaiting_review: "review", completed: "report", failed: "inspect_failure", cancelled: "report",
+  waiting_user: "answer_decision", waiting_external: "wait", in_progress: "wait" };
+
+export function taskProgress(engine, task, run) {
+  const owner = task.metadata?.workflow?.owner?.agent || task.assigned_to;
+  const block = task.status === "blocked" && task.metadata?.dispatchBlock;
+  if (block) return { owner, status: task.status, phase: task.phase, blockedBy: block, error: task.error,
+    nextAction: { ...block.nextAction, owner: task.from_agent } };
+  const collaboration = collaborationProgress(engine, task, run);
+  if (collaboration) return { ...collaboration, status: collaboration.state, phase: collaboration.state,
+    phaseLabel: collaboration.state, owner: collaboration.nextAction.owner, taskStatus: task.status, taskPhase: task.phase };
+  const action = phaseActions[task.phase] || "inspect_task";
+  return { owner, status: task.status, phase: task.phase, ...(task.error && { error: task.error }),
+    nextAction: { action, owner: ["wait", "revise"].includes(action) ? owner : task.from_agent } };
+}
+
 function resolvedRun(engine, task, actor) {
   const root = task.metadata?.workRunBinding ? engine.repos.getTask(task.metadata.workRunBinding.taskId) : task;
   const run = workRunOverview(engine, root, actor);
@@ -401,7 +443,8 @@ export function createCollaborationHandler(bridgeDb, actor, { worker = false, op
     if (!actionNames.includes(action)) throw new Error("Unknown collaboration action");
     if (worker && action !== "brief") throw new Error("This action requires the lead tool profile");
     if (action === "open") {
-      if (!open || !actor.actorSessionId || taskId !== undefined) throw new Error("Opening intake requires the host-bound lead and a new event key");
+      if (!open || !actor.actorSessionId) throw new Error("Open this request from a host-bound Lead session.");
+      if (taskId !== undefined) throw new Error("open creates a task. To continue a taskId, use resume.");
       const key = required(eventId, "eventId");
       const { cwd, title, priority, readRoots, writeRoots, allowedCommands, requestedTools, forbiddenOperations, contract } = args;
       const intakeTaskId = `collaboration-${hash([actor.actorAgent, actor.actorSessionId, key]).slice(0, 32)}`;
@@ -410,7 +453,7 @@ export function createCollaborationHandler(bridgeDb, actor, { worker = false, op
         taskId: intakeTaskId, prompt: args.objective, cwd, title, priority, readRoots,
         writeRoots, allowedCommands, requestedTools, forbiddenOperations, contract,
         collaborationMode: mode ?? "auto", autoWakeup: args.autoWakeup, wakeupDriver: args.wakeupDriver,
-      }, args).then(result => ({ ...result.collaboration, taskId: result.task.id, task: result.task, preflight: result.preflight,
+      }, args).then(result => result.ok === false ? result : ({ ...result.collaboration, taskId: result.task.id, task: result.task, preflight: result.preflight,
         ...(result.wakeupRoute && { wakeupRoute: result.wakeupRoute }) }));
     }
     if (action === "plan" && !taskId) {
@@ -507,6 +550,17 @@ export function createCollaborationHandler(bridgeDb, actor, { worker = false, op
       return { ok: true, result, state: active.status, run: active, nextAction: nextRunAction(engine, active) };
     });
   };
+}
+
+export function acceptDelivery(bridgeDb, actor, args) {
+  if (!args.runId) return { ok: true, result: bridgeDb.acceptTaskDelivery({ ...args, actorAgent: actor.actorAgent }) };
+  if (!actor.actorSessionId) throw new Error("Work run acceptance requires the bound host session.");
+  if (!Number.isInteger(args.runVersion) || !Array.isArray(args.requirementEvidence)) {
+    throw new Error("Run acceptance requires runVersion and requirementEvidence. Read the current run with collaborate status.");
+  }
+  return { ok: true, result: submitWorkRunReceipt(bridgeDb.engine, {
+    ...args, ...actor, receiptId: args.eventId, outcome: "accept",
+  }) };
 }
 
 export function registerCollaborationTools(registerBridgeTool, bridgeDb, actor, options = {}) {

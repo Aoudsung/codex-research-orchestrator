@@ -957,6 +957,25 @@ export class BridgeEngine {
     return this.repos.listTasks(args);
   }
 
+  recordDispatchFailure(taskId, failure) {
+    const action = failure.errorCode === "CLI_UNAVAILABLE" ? "restore_provider" : "fix_preflight";
+    const blocked = { errorCode: failure.errorCode, error: failure.error, nextAction: { action } };
+    if (failure.preflight) {
+      const p = failure.preflight;
+      blocked.missingReadRoots = p.missingReadRoots;
+      blocked.incompatibleTools = p.incompatibleTools;
+      blocked.incompatibleCommands = p.incompatibleCommands;
+      blocked.unwritableRoots = p.directoryChecks.filter(check => check.mode === "write" && !check.writable).map(check => check.root);
+    }
+    this.repos.atomic(() => {
+      const task = taskId && this.repos.getTask(taskId);
+      if (!task || task.metadata?.inFlightAttemptId || ["completed", "failed", "cancelled"].includes(task.status)) return;
+      this.repos.putTask({ ...task, phase: "blocked", phase_label: PHASE_LABELS.blocked, status: "blocked",
+        error: blocked.error, metadata: { ...task.metadata, dispatchBlock: blocked }, updated_at: this._nowIso() });
+    });
+    return { ...failure, ...(failure.task && { task: this.repos.getTask(taskId) }), taskId: taskId || null, nextAction: blocked.nextAction };
+  }
+
   claimTask({
     taskId = null,
     agent,
@@ -1011,7 +1030,7 @@ export class BridgeEngine {
 
       const refreshed = this.repos.getTask(targetId);
       const nextPhase =
-        refreshed.phase === "ready" || refreshed.phase === "pending_preflight"
+        refreshed.phase === "ready" || refreshed.phase === "pending_preflight" || refreshed.metadata?.dispatchBlock
           ? "in_progress"
           : refreshed.phase;
 
@@ -1026,12 +1045,15 @@ export class BridgeEngine {
           }
         : refreshed.metadata;
 
+      const metadata = { ...updatedMetadata };
+      delete metadata.dispatchBlock;
       return this.repos.putTask({
         ...refreshed,
+        error: refreshed.metadata?.dispatchBlock ? null : refreshed.error,
         status: "in_progress",
         phase: nextPhase,
         phase_label: PHASE_LABELS[nextPhase] || nextPhase,
-        metadata: updatedMetadata,
+        metadata,
         updated_at: this._nowIso(),
       });
     });
@@ -2618,11 +2640,11 @@ export class BridgeEngine {
         passed:
           passed === null || passed === undefined ? null : Boolean(passed),
         summary,
-        details: details || {},
+        details: applied == null ? { ...details, applicationReported: false } : details || {},
         createdAt: now,
       });
 
-      if (Array.isArray(patchIds) && patchIds.length > 0) {
+      if (patchIds.length > 0 && (passed != null || applied != null)) {
         const nextPatchStatus =
           passed === false
             ? "validation_failed"
@@ -2639,7 +2661,7 @@ export class BridgeEngine {
               status:
                 existingPatch.status === "superseded"
                   ? "superseded"
-                  : nextPatchStatus,
+                  : nextPatchStatus === "submitted" && existingPatch.appliedAt ? "applied" : nextPatchStatus,
               appliedAt: applied
                 ? existingPatch.appliedAt || now
                 : existingPatch.appliedAt,
@@ -2650,7 +2672,7 @@ export class BridgeEngine {
       }
 
       let nextPhase = task.phase;
-      if (passed === false || !applied) {
+      if (passed === false || applied === false) {
         nextPhase = "awaiting_revision";
       } else if (passed === true) {
         nextPhase = "awaiting_review";
@@ -2684,7 +2706,7 @@ export class BridgeEngine {
               ? `Validation Failed (${PHASE_LABELS[nextPhase]}): [${patchIds.join(", ")}]`
               : passed === true
                 ? `Validation Passed (${PHASE_LABELS[nextPhase]}): [${patchIds.join(", ")}]`
-                : `Patches Applied: [${patchIds.join(", ")}]`,
+                : `${applied ? "Patches Applied" : "Validation Recorded"}: [${patchIds.join(", ")}]`,
           content: summary,
           metadata: {
             artifactKind: "validation_feedback",
@@ -2742,7 +2764,7 @@ export class BridgeEngine {
     });
   }
 
-  getTaskOverview(taskId, actor = {}) {
+  getTaskOverview(taskId, actor = {}, { detail = true } = {}) {
     const task = this.repos.getTask(taskId);
     if (!task) return null;
 
@@ -2774,25 +2796,26 @@ export class BridgeEngine {
         seq: Number(v.seq),
         validatorAgent: v.validatorAgent,
         patchIds: v.patchIds,
-        applied: Boolean(v.applied),
+        applied: v.details?.applicationReported === false ? null : Boolean(v.applied),
+        commands: v.details?.commands || [],
         passed: v.passed === null ? null : Boolean(v.passed),
         summary: v.summary,
         createdAt: v.createdAt,
       }));
 
-    const recentMessages = this.readMessages({
+    const recentMessages = detail ? this.readMessages({
       toAgent: "*",
       taskId,
       markAsRead: false,
       markConsumed: false,
       limit: 10,
-    });
+    }) : [];
 
     return {
       ...(task.metadata?.workRun || task.metadata?.workRunBinding ? { workRun: workRunOverview(this, task, actor) } : {}),
       taskId: task.id,
       title: task.title,
-      ...workflow.workflowOverview(this, task),
+      ...(detail && workflow.workflowOverview(this, task)),
       status: task.status,
       phase: task.phase,
       phaseLabel: task.phase_label,
@@ -2823,7 +2846,7 @@ export class BridgeEngine {
         ...m,
         contentPreview: String(content || "").slice(0, 240),
       })),
-      collaborationRecovery: this.getCollaborationRecoveryDigest(),
+      ...(detail && { collaborationRecovery: this.getCollaborationRecoveryDigest() }),
       currentCursor: this.getCurrentSeq(),
     };
   }

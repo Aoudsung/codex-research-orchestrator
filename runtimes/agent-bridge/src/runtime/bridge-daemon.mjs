@@ -119,12 +119,14 @@ export class BridgeDaemonServer {
     callerSessionId = null,
     toolProfile = "compact",
     researchMemoryProject = null,
+    clientWorkspace = this.bridgeDb.getClientWorkspace(),
   } = {}) {
     const key = JSON.stringify([
       callerAgent,
       callerSessionId || "",
       toolProfile,
       researchMemoryProject || "",
+      clientWorkspace,
     ]);
     if (this.registries.has(key)) return this.registries.get(key);
     const prevProj = process.env.RESEARCH_MEMORY_PROJECT;
@@ -136,6 +138,7 @@ export class BridgeDaemonServer {
         defaultCaller: callerAgent,
         explicitCaller: callerAgent,
         callerSessionId,
+        clientWorkspace,
         toolProfile,
         warmPool: this.warmPool,
         submitBackgroundTurn: (fn) => this._submitBackgroundTurn(fn),

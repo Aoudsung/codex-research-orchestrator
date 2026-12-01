@@ -6,12 +6,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+import uuid
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
@@ -650,6 +652,98 @@ class SetupTests(unittest.TestCase):
         doc = self.run_cli("doctor", "--client", "codex", "--node", str(self.node))
         self.assertTrue(doc["checks"]["configuration"]["selection_generated"])
         self.assertTrue(doc["checks"]["configuration"]["selection_applied"])
+
+    @unittest.skipUnless(shutil.which("node"), "requires the MCP runtime")
+    def test_installed_compact_lifecycle_and_task_status(self):
+        self.install()
+        self.run_cli("connect", "--client", "codex", "--unified", "--apply", "--node", shutil.which("node"))
+        config = tomllib.loads((self.project / ".codex/config.toml").read_text())["mcp_servers"]["cro_agent_bridge"]
+        fixture = self.executable("codex-provider", """exec """ + shlex.quote(sys.executable) + """ - "$@" <<'PYTHON'
+import json, os, sys
+parent = next((s for s in sys.argv if s.startswith("fixture-session-")), None)
+session = parent if "resume" in sys.argv else f"fixture-session-{os.getpid()}"
+print(json.dumps({"type":"thread.started", "thread_id":session, "model":"fixture-model"}))
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"done"}}))
+PYTHON
+""")
+        def call(tool, action, *, caller="codex", session="lead", fail=False, **args):
+            env = {**os.environ, **config["env"], "MCP_CALLER_AGENT": caller, "BRIDGE_CALLER_SESSION_ID": session,
+                   "MCP_ONE_SHOT_WORKER": "1", "BRIDGE_DISABLE_CLI_WAKEUP": "1", "BRIDGE_DISABLE_WAKEUP_DAEMON": "1",
+                   "BRIDGE_DISABLE_WARM_POOL": "1", "CODEX_BIN": str(fixture), "CLAUDE_BIN": str(self.bin / "absent")}
+            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "bridge_" + tool, "arguments": {"action": action, **args}}}
+            if caller == "codex":
+                env.pop("BRIDGE_CALLER_SESSION_ID", None)
+                env.pop("CODEX_THREAD_ID", None)
+                request["params"]["_meta"] = {"threadId": str(uuid.uuid5(uuid.NAMESPACE_URL, session))}
+            completed = subprocess.run([config["command"], *config["args"]], cwd=self.project, env=env,
+                                       input=json.dumps(request) + "\n", text=True, capture_output=True, timeout=10, check=True)
+            reply = next(msg["result"] for msg in map(json.loads, completed.stdout.splitlines()) if msg.get("id") == 1)
+            body = json.loads(reply["content"][0]["text"])
+            self.assertEqual(reply["isError"], fail, body.get("error"))
+            return body
+
+        opened = call("collaborate", "open", mode="boost", objective="/boost Investigate missing rows", eventId="open")
+        root = opened["taskId"]
+        call("collaborate", "start", taskId=root, eventId="start")
+        summary = call("status", "task", taskId=root)
+        self.assertEqual(summary["nextAction"]["action"], "provision_members")
+        self.assertNotIn("workRun", summary)
+        for step in ("candidate", "candidate-challenge", "lead-check"):
+            session = "lead" if step == "lead-check" else step
+            if step != "lead-check":
+                child = "child-" + step
+                call("dispatch", "create_task", taskId=child, target="codex", prompt="Inspect the sample")
+                call("deliver", "claim", taskId=child, collaborationTaskId=root, session=session)
+                current = call("status", "task", taskId=root)
+                call("collaborate", "bind", taskId=root, eventId="bind-" + step,
+                     runVersion=current["runVersion"], memberId=step, memberTaskId=child)
+            brief = call("collaborate", "brief", taskId=root, stepId=step, session=session)
+            call("deliver", "receipt", taskId=root, runId=root, stepId=step, stepVersion=brief["step"]["version"],
+                 session=session, receiptId="receipt-" + step, evidence=["fixture:" + step], summary="Verified sample",
+                 outcome="delivered")
+        final = call("collaborate", "status", taskId=root)
+        evidence = [dict(requirementId=r["requirementId"], stepId=step, stepVersion=1, receiptId="receipt-" + step,
+                         evidenceRefs=["fixture:" + step]) for r in final["run"]["requirements"]]
+        acceptance = dict(taskId=root, runId=root, eventId="accept", runVersion=final["run"]["version"], requirementEvidence=evidence)
+        self.assertEqual(call("deliver", "accept", **acceptance)["result"]["status"], "completed")
+        self.assertTrue(call("deliver", "accept", **acceptance)["result"]["duplicate"])
+
+        msg = call("inbox", "send", caller="claude-code", session="peer", toAgent="codex", content="Question")["message"]
+        self.assertEqual(call("inbox", "reply", replyTo=msg["id"], content="Answer")["message"]["to_agent"], "claude-code")
+        options = dict(prompt="Inspect input", target="codex", model="fixture-model", effort="low", deliveryMode="read_only")
+        rejected = call("dispatch", "exec", taskId="retry", readRoots=["missing"], fail=True, **options)
+        self.assertEqual(rejected["errorCode"], "PREFLIGHT_FAILED")
+        blocked = call("status", "task", taskId="retry")
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["blockedBy"]["missingReadRoots"], ["missing"])
+        (self.project / "missing").touch()
+        first = call("dispatch", "exec", taskId="retry", **options)
+        self.assertNotIn("blockedBy", call("status", "task", taskId="retry"))
+        second = call("dispatch", "exec", **options)
+        self.assertNotEqual(first["sessionId"], second["sessionId"])
+        self.assertEqual(call("dispatch", "resume", taskId=first["taskId"], **options)["sessionId"], first["sessionId"])
+        failure = call("dispatch", "exec", target="claude-code", prompt="Check provider", fail=True)
+        self.assertEqual(call("status", "task", taskId=failure["taskId"])["nextAction"]["action"], "restore_provider")
+        other = self.root / "other"
+        other.mkdir()
+        call("dispatch", "create_task", cwd=str(other), taskId="other", target="codex", prompt="Other workspace")
+        self.assertNotIn("other", [t["id"] for t in call("status", "list_tasks")["tasks"]])
+        self.assertEqual([t["id"] for t in call("status", "list_tasks", cwd=str(other))["tasks"]], ["other"])
+
+        call("dispatch", "create_task", taskId="patch", target="claude-code", prompt="Edit sample")
+        call("deliver", "submit_patch", taskId="patch", patchId="v1", caller="claude-code", session="peer",
+             content="--- a/sample\n+++ b/sample\n@@ -1 +1 @@\n-old\n+new\n")
+        check = dict(taskId="patch", patchId="v1", summary="Check sample", commands=["sample-check"])
+        call("deliver", "validate", **check)
+        unknown = call("status", "task", taskId="patch")["latestValidation"]
+        self.assertEqual((unknown["patchIds"], unknown["passed"], unknown["applied"], unknown["commands"]),
+                         (["v1"], None, None, ["sample-check"]))
+        call("deliver", "validate", **check, passed=True, applied=True)
+        checked = call("status", "task", taskId="patch")
+        self.assertTrue(checked["latestValidation"]["passed"])
+        self.assertEqual(checked["patchSummary"]["patches"][0]["status"], "applied")
+        self.assertIn("validations", call("status", "task", taskId="patch", detail=True))
 
 
 if __name__ == "__main__":

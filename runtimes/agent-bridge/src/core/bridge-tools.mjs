@@ -41,10 +41,12 @@ import {
   captureCollaborationIntake,
   claimCollaborationSession,
   collaborationWakeupRoute,
+  acceptDelivery,
   configureCollaborationWakeup,
   createCollaborationHandler,
   isCollaborationCommand,
   registerCollaborationTools,
+  taskProgress,
 } from "./collaboration-tools.mjs";
 import { registerWorkBoardTools } from "./work-board-tools.mjs";
 import { registerCompoundBridgeTools } from "./compound-tools.mjs";
@@ -130,6 +132,7 @@ export function registerBridgeTools(
     callerSessionId = null,
     warmPool = null,
     submitBackgroundTurn = null,
+    clientWorkspace = bridgeDb.getClientWorkspace(),
   } = {}
 ) {
   const callerAgent = explicitCaller || process.env.MCP_CALLER_AGENT || defaultCaller;
@@ -148,11 +151,15 @@ export function registerBridgeTools(
       researchMemoryMode: "none",
     };
   }
+  const workerProfile = resolvedProfile === "worker";
+  const collaborate = createCollaborationHandler(bridgeDb, actor, { worker: workerProfile });
   if (resolvedProfile === "compact" || resolvedProfile === "patch_worker") {
     return registerCompoundBridgeTools(server, bridgeDb, {
       callerAgent,
       actorSessionId,
       toolProfile: resolvedProfile,
+      createBridgeTask,
+      clientWorkspace,
       warmPool,
       submitBackgroundTurn,
     });
@@ -228,9 +235,6 @@ export function registerBridgeTools(
       }
     },
   });
-
-  const workerProfile = resolvedProfile === "worker";
-  const collaborate = createCollaborationHandler(bridgeDb, actor, { worker: workerProfile });
 
   // ===========================================================================
   // 1. bridge_send_message
@@ -554,7 +558,7 @@ export function registerBridgeTools(
   // ===========================================================================
   // 5. bridge_create_task
   // ===========================================================================
-  const createBridgeTask = registerBridgeTool(
+  registerBridgeTool(
     {
       name: "bridge_create_task",
       description: "Create a task or named work plan.",
@@ -597,198 +601,205 @@ export function registerBridgeTools(
         required: ["prompt"],
       },
     },
-    async (args, opening = null) => {
-      const original = args.taskId ? bridgeDb.getTaskById(args.taskId) : null;
-      const collaborationIntake = args.collaborationMode != null || isCollaborationCommand(args.prompt);
-      if (collaborationIntake && (!actorSessionId || args.fromAgent && args.fromAgent !== callerAgent ||
-          args.assignedTo && args.assignedTo !== callerAgent || args.requiredConversationId && args.requiredConversationId !== actorSessionId ||
-          args.protocolVersion === 1 || args.workMode || args.workPlan || args.waitForCompletion || args.planId || args.metadata?.planId ||
-          original && original.prompt !== args.prompt)) {
-        throw new Error("Collaboration intake requires the host-bound lead as owner and creates a planning task; use bridge_collaborate to compose the run.");
-      }
-      if ((args.workMode || args.workPlan) && args.fromAgent && args.fromAgent !== callerAgent) {
-        throw new Error("Only the acting lead can create a work run");
-      }
-      const effectivePlanId = args.planId || args.metadata?.planId || null;
-      let planned = null;
-      if (effectivePlanId) {
-        const planCtx = bridgeDb.getContext(`dispatch_plans:${effectivePlanId}`);
-        if (planCtx?.value) {
-          try {
-            planned =
-              typeof planCtx.value === "string"
-                ? JSON.parse(planCtx.value)
-                : planCtx.value;
-          } catch {
-            planned = null;
-          }
+    createBridgeTask
+  );
+
+  async function createBridgeTask(args, opening = null) {
+    const original = args.taskId ? bridgeDb.getTaskById(args.taskId) : null;
+    const collaborationIntake = args.collaborationMode != null || isCollaborationCommand(args.prompt);
+    if (collaborationIntake && (!actorSessionId || args.fromAgent && args.fromAgent !== callerAgent ||
+        args.assignedTo && args.assignedTo !== callerAgent || args.requiredConversationId && args.requiredConversationId !== actorSessionId ||
+        args.protocolVersion === 1 || args.workMode || args.workPlan || args.waitForCompletion || args.planId || args.metadata?.planId ||
+        original && original.prompt !== args.prompt)) {
+      throw new Error("Collaboration intake requires the host-bound lead as owner and creates a planning task; use bridge_collaborate to compose the run.");
+    }
+    if ((args.workMode || args.workPlan) && args.fromAgent && args.fromAgent !== callerAgent) {
+      throw new Error("Only the acting lead can create a work run");
+    }
+    const effectivePlanId = args.planId || args.metadata?.planId || null;
+    let planned = null;
+    if (effectivePlanId) {
+      const planCtx = bridgeDb.getContext(`dispatch_plans:${effectivePlanId}`);
+      if (planCtx?.value) {
+        try {
+          planned =
+            typeof planCtx.value === "string"
+              ? JSON.parse(planCtx.value)
+              : planCtx.value;
+        } catch {
+          planned = null;
         }
       }
-      const assignedTo =
-        collaborationIntake ? callerAgent : args.assignedTo || original?.assigned_to || planned?.selectedAgent || targetAgent;
-      const cwd = args.cwd || original?.cwd || process.cwd();
-      const defaults = original ? { contract: {}, forbiddenOperations: [] } : projectWorkflowDefaults(cwd);
-      const protocolVersion = args.protocolVersion ?? (original ? original.metadata?.protocolVersion || 1 : 2);
-      const workflowDefaults = Array.isArray(defaults.forbiddenOperations)
-        ? defaults.forbiddenOperations
-        : [];
-      const reuseForbiddenDefaults = Array.isArray(
-        original?.metadata?.workflowDefaultForbiddenOperations
-      )
-        ? original.metadata.workflowDefaultForbiddenOperations
-        : [];
-      const permissions = {
-        readRoots: args.readRoots || args.metadata?.readRoots || original?.permissions?.readRoots || [],
-        writeRoots: args.writeRoots || args.metadata?.writeRoots || original?.permissions?.writeRoots || [],
-        requestedTools: args.requestedTools || original?.permissions?.requestedTools || [],
-        allowedCommands: args.allowedCommands || original?.permissions?.allowedCommands || [],
-        forbiddenOperations: [
-          ...new Set([
-            ...workflowDefaults,
-            ...(args.forbiddenOperations
-              ? [...reuseForbiddenDefaults, ...args.forbiddenOperations]
-              : original?.permissions?.forbiddenOperations || []),
-          ]),
-        ],
-      };
+    }
+    const assignedTo =
+      collaborationIntake ? callerAgent : args.assignedTo || original?.assigned_to || planned?.selectedAgent || targetAgent;
+    const cwd = args.cwd || original?.cwd || clientWorkspace;
+    const defaults = original ? { contract: {}, forbiddenOperations: [] } : projectWorkflowDefaults(cwd);
+    const protocolVersion = args.protocolVersion ?? (original ? original.metadata?.protocolVersion || 1 : 2);
+    const workflowDefaults = Array.isArray(defaults.forbiddenOperations)
+      ? defaults.forbiddenOperations
+      : [];
+    const reuseForbiddenDefaults = Array.isArray(
+      original?.metadata?.workflowDefaultForbiddenOperations
+    )
+      ? original.metadata.workflowDefaultForbiddenOperations
+      : [];
+    const permissions = {
+      readRoots: args.readRoots || args.metadata?.readRoots || original?.permissions?.readRoots || [],
+      writeRoots: args.writeRoots || args.metadata?.writeRoots || original?.permissions?.writeRoots || [],
+      requestedTools: args.requestedTools || original?.permissions?.requestedTools || [],
+      allowedCommands: args.allowedCommands || original?.permissions?.allowedCommands || [],
+      forbiddenOperations: [
+        ...new Set([
+          ...workflowDefaults,
+          ...(args.forbiddenOperations
+            ? [...reuseForbiddenDefaults, ...args.forbiddenOperations]
+            : original?.permissions?.forbiddenOperations || []),
+        ]),
+      ],
+    };
 
-      const runtime =
-        args.runtime ||
-        (assignedTo === "antigravity"
-          ? "agy-cli"
-          : assignedTo === "codex"
-            ? "codex-cli"
-            : "claude-cli");
+    const runtime =
+      args.runtime ||
+      (assignedTo === "antigravity"
+        ? "agy-cli"
+        : assignedTo === "codex"
+          ? "codex-cli"
+          : "claude-cli");
 
-      const preflight = runTaskPreflight({
-        runtime,
-        deliveryMode: args.deliveryMode || original?.metadata?.deliveryMode || "direct",
-        cwd,
-        permissions,
+    const preflight = runTaskPreflight({
+      runtime,
+      deliveryMode: args.deliveryMode || original?.metadata?.deliveryMode || "direct",
+      cwd,
+      permissions,
+    });
+
+    const createTask = () => bridgeDb.createTask({
+      workMode: args.workMode,
+      workPlan: args.workPlan,
+      ...actor,
+      taskId: args.taskId || null,
+      planId: effectivePlanId,
+      contract: original || protocolVersion === 1 ? args.contract : { ...defaults.contract, ...args.contract },
+      protocolVersion,
+      fromAgent: args.fromAgent || callerAgent,
+      assignedTo,
+      title: args.title || args.prompt.slice(0, 72),
+      prompt: args.prompt,
+      cwd,
+      priority: args.priority || "normal",
+      requiredModel:
+        args.requiredModel ||
+        args.metadata?.requiredModel ||
+        planned?.selectedModel ||
+        null,
+      requiredConversationId: collaborationIntake ? actorSessionId :
+        args.requiredConversationId ||
+        args.metadata?.requiredConversationId ||
+        (planned?.sessionMode === "pinned" ? planned?.targetSessionId : null) ||
+        null,
+      permissions: collaborationIntake
+        ? { ...preflight.consolidatedPermissionChecklist, writeRoots: [] }
+        : preflight.consolidatedPermissionChecklist,
+      metadata: {
+        ...args.metadata,
+        ...(collaborationIntake && { leadThreadId: actorSessionId, coordinationOnly: true, autoSubscribeThread: false }),
+        ...(args.effort ? { effort: args.effort } : {}),
+        deliveryMode: preflight.deliveryMode,
+        ...(workflowDefaults.length > 0
+          ? { workflowDefaultForbiddenOperations: workflowDefaults }
+          : {}),
+        ...(args.isolationProfile
+          ? { isolationProfile: args.isolationProfile }
+          : {}),
+        ...(args.threadId ? { threadId: args.threadId } : {}),
+      },
+    });
+
+    let collaborationRoute = null;
+    const task = collaborationIntake ? bridgeDb.engine.repos.atomic(() => {
+      const created = createTask();
+      captureCollaborationIntake(bridgeDb.engine, created, actor, {
+        mode: args.collaborationMode, permissions: preflight.consolidatedPermissionChecklist, opening,
       });
-
-      const createTask = () => bridgeDb.createTask({
-        workMode: args.workMode,
-        workPlan: args.workPlan,
-        ...actor,
-        taskId: args.taskId || null,
-        planId: effectivePlanId,
-        contract: original || protocolVersion === 1 ? args.contract : { ...defaults.contract, ...args.contract },
-        protocolVersion,
-        fromAgent: args.fromAgent || callerAgent,
-        assignedTo,
-        title: args.title || args.prompt.slice(0, 72),
-        prompt: args.prompt,
-        cwd,
-        priority: args.priority || "normal",
-        requiredModel:
-          args.requiredModel ||
-          args.metadata?.requiredModel ||
-          planned?.selectedModel ||
-          null,
-        requiredConversationId: collaborationIntake ? actorSessionId :
-          args.requiredConversationId ||
-          args.metadata?.requiredConversationId ||
-          (planned?.sessionMode === "pinned" ? planned?.targetSessionId : null) ||
-          null,
-        permissions: collaborationIntake
-          ? { ...preflight.consolidatedPermissionChecklist, writeRoots: [] }
-          : preflight.consolidatedPermissionChecklist,
-        metadata: {
-          ...args.metadata,
-          ...(collaborationIntake && { leadThreadId: actorSessionId, coordinationOnly: true, autoSubscribeThread: false }),
-          ...(args.effort ? { effort: args.effort } : {}),
-          deliveryMode: preflight.deliveryMode,
-          ...(workflowDefaults.length > 0
-            ? { workflowDefaultForbiddenOperations: workflowDefaults }
-            : {}),
-          ...(args.isolationProfile
-            ? { isolationProfile: args.isolationProfile }
-            : {}),
-          ...(args.threadId ? { threadId: args.threadId } : {}),
-        },
+      collaborationRoute = configureCollaborationWakeup(bridgeDb.engine, created, actor, args);
+      return created;
+    }) : createTask();
+    if (!preflight.ok) {
+      return bridgeDb.engine.recordDispatchFailure(task.id, {
+        ok: false, errorCode: "PREFLIGHT_FAILED", error: "Execution readiness checks failed", preflight, task,
       });
+    }
+    if (collaborationIntake) {
+      return { ok: true, task, binding: task.binding, preflight, collaboration: collaborate({ action: "status", taskId: task.id }),
+        ...(collaborationRoute && { wakeupRoute: collaborationRoute }) };
+    }
 
-      let collaborationRoute = null;
-      const task = collaborationIntake ? bridgeDb.engine.repos.atomic(() => {
-        const created = createTask();
-        captureCollaborationIntake(bridgeDb.engine, created, actor, {
-          mode: args.collaborationMode, permissions: preflight.consolidatedPermissionChecklist, opening,
-        });
-        collaborationRoute = configureCollaborationWakeup(bridgeDb.engine, created, actor, args);
-        return created;
-      }) : createTask();
-      if (collaborationIntake) {
-        return { ok: true, task, binding: task.binding, preflight, collaboration: collaborate({ action: "status", taskId: task.id }),
-          ...(collaborationRoute && { wakeupRoute: collaborationRoute }) };
-      }
+    const lease = bridgeDb.grantTaskLease({
+      taskId: task.id,
+      agent: assignedTo,
+      permissions: preflight.consolidatedPermissionChecklist,
+      preflight,
+    });
 
-      const lease = preflight.ok ? bridgeDb.grantTaskLease({
+    let wakeupRoute = bridgeDb.getWakeupRoute(task.id, args.fromAgent || callerAgent);
+    const resolvedFromAgent = args.fromAgent || callerAgent;
+    const resolvedCallerSessionId =
+      args.callerSessionId ||
+      args.metadata?.callerSessionId ||
+      process.env.BRIDGE_CALLER_SESSION_ID ||
+      (args.autoWakeup === true && resolvedFromAgent === "codex"
+        ? process.env.CODEX_THREAD_ID || null
+        : null);
+    if (resolvedCallerSessionId && args.autoWakeup !== false && !wakeupRoute) {
+      const defaultDriver =
+        resolvedFromAgent === "codex"
+          ? process.env.BRIDGE_WAKEUP_DRIVER ||
+            (process.env.BRIDGE_CODEX_APP_SERVER_URL
+              ? "app_server_ws"
+              : fs.existsSync(resolveCodexIpcSocketPath())
+                ? "codex_ipc"
+                : "cli_resume")
+          : resolvedFromAgent === "antigravity"
+            ? "agy_cli"
+            : "claude_cli";
+      wakeupRoute = bridgeDb.configureWakeupRoute({
         taskId: task.id,
-        agent: assignedTo,
-        permissions: preflight.consolidatedPermissionChecklist,
-        preflight,
-      }) : null;
+        threadId: args.threadId || null,
+        toAgent: resolvedFromAgent,
+        targetSessionId: resolvedCallerSessionId,
+        driver: args.wakeupDriver || defaultDriver,
+        cwd,
+        enabled: true,
+      });
+    }
 
-      let wakeupRoute = bridgeDb.getWakeupRoute(task.id, args.fromAgent || callerAgent);
-      const resolvedFromAgent = args.fromAgent || callerAgent;
-      const resolvedCallerSessionId =
-        args.callerSessionId ||
-        args.metadata?.callerSessionId ||
-        process.env.BRIDGE_CALLER_SESSION_ID ||
-        (args.autoWakeup === true && resolvedFromAgent === "codex"
-          ? process.env.CODEX_THREAD_ID || null
-          : null);
-      if (resolvedCallerSessionId && args.autoWakeup !== false && !wakeupRoute) {
-        const defaultDriver =
-          resolvedFromAgent === "codex"
-            ? process.env.BRIDGE_WAKEUP_DRIVER ||
-              (process.env.BRIDGE_CODEX_APP_SERVER_URL
-                ? "app_server_ws"
-                : fs.existsSync(resolveCodexIpcSocketPath())
-                  ? "codex_ipc"
-                  : "cli_resume")
-            : resolvedFromAgent === "antigravity"
-              ? "agy_cli"
-              : "claude_cli";
-        wakeupRoute = bridgeDb.configureWakeupRoute({
-          taskId: task.id,
-          threadId: args.threadId || null,
-          toAgent: resolvedFromAgent,
-          targetSessionId: resolvedCallerSessionId,
-          driver: args.wakeupDriver || defaultDriver,
-          cwd,
-          enabled: true,
-        });
-      }
-
-      if (args.waitForCompletion) {
-        const finalTask = await bridgeDb.waitForTask({
-          taskId: task.id,
-          timeoutMs: args.timeoutMs || 60_000,
-        });
-        return {
-          ok: true,
-          completed:
-            finalTask?.status === "completed" || finalTask?.status === "failed",
-          task: finalTask,
-          binding: finalTask?.binding,
-          preflight,
-          lease,
-          ...(wakeupRoute ? { wakeupRoute } : {}),
-        };
-      }
-
+    if (args.waitForCompletion) {
+      const finalTask = await bridgeDb.waitForTask({
+        taskId: task.id,
+        timeoutMs: args.timeoutMs || 60_000,
+      });
       return {
         ok: true,
-        task: bridgeDb.getTaskById(task.id),
-        binding: task.binding,
+        completed:
+          finalTask?.status === "completed" || finalTask?.status === "failed",
+        task: finalTask,
+        binding: finalTask?.binding,
         preflight,
         lease,
         ...(wakeupRoute ? { wakeupRoute } : {}),
       };
     }
-  );
+
+    return {
+      ok: true,
+      task: bridgeDb.getTaskById(task.id),
+      binding: task.binding,
+      preflight,
+      lease,
+      ...(wakeupRoute ? { wakeupRoute } : {}),
+    };
+  }
 
   registerCollaborationTools(registerBridgeTool, bridgeDb, actor, { worker: workerProfile, open: createBridgeTask });
   const registerBoardTool = workerProfile ? (definition, handler) => {
@@ -816,9 +827,10 @@ export function registerBridgeTools(
         type: "object",
         additionalProperties: false,
         properties: {
+          cwd: { type: "string" },
           assignedTo: { type: "string" },
           fromAgent: { type: "string" },
-          status: { type: "string", enum: ["pending", "in_progress", "completed", "failed", "cancelled"] },
+          status: { type: "string", enum: ["pending", "blocked", "in_progress", "completed", "failed", "cancelled"] },
           phase: { type: "string", enum: Object.keys(PHASE_LABELS) },
           limit: { type: "number" },
         },
@@ -826,6 +838,7 @@ export function registerBridgeTools(
     },
     async (args) => {
       const tasks = bridgeDb.listTasks({
+        cwd: args.cwd,
         assignedTo: args.assignedTo || null,
         fromAgent: args.fromAgent || null,
         status: args.status || null,
@@ -1280,6 +1293,7 @@ export function registerBridgeTools(
       return {
         ok: true,
         ...overview,
+        ...taskProgress(bridgeDb.engine, bridgeDb.getTaskById(args.taskId), overview.workRun),
       };
     }
   );
@@ -1512,16 +1526,14 @@ export function registerBridgeTools(
       ] } : {}),
     } }, async args => {
       const { operation, ...payload } = args;
-      if (operation === "work_step" || (name === "bridge_accept_task_delivery" && args.runId)) {
+      if (name === "bridge_accept_task_delivery") return acceptDelivery(bridgeDb, actor, payload);
+      if (operation === "work_step") {
         if (!actorSessionId) throw new Error("This work run operation requires a host-bound caller session.");
-        const accepting = name === "bridge_accept_task_delivery";
-        if (!accepting && !["progress", "delivered", "counterexample", "revise"].includes(args.outcome)) {
+        if (!["progress", "delivered", "counterexample", "revise"].includes(args.outcome)) {
           throw new Error("Use progress, delivered, counterexample, or revise for a work step.");
         }
         return { ok: true, result: submitWorkRunReceipt(bridgeDb.engine, {
           ...payload, ...actor,
-          receiptId: accepting ? args.eventId : args.receiptId,
-          outcome: accepting ? "accept" : args.outcome,
         }) };
       }
       const handler = name === "bridge_submit_task_receipt" && operation === "signal" ? "signalTaskEvent" : method;

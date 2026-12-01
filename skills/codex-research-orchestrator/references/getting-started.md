@@ -9,6 +9,8 @@ python3 /path/to/codex-research-orchestrator/setup.py install --project /path/to
 ```
 - Installs skill into `.agents/skills/codex-research-orchestrator` and optional bridge runtime into `.research-orchestrator/runtime/agent-bridge` (use `--skill-only` for native research without bridge; `--upgrade` backs up and replaces managed files while preserving project records and DBs).
 
+From a managed research workspace, run `python3 .research-orchestrator/update.py --check` to preview a GitHub update. Apply the printed pinned command when the user requests an upgrade. For offline updates pass `--source /path/to/extracted-framework`. Older projects can acquire the updater by running `python3 setup.py update --source . --project /path/to/project` from the current framework checkout.
+
 ## 2. Initialize from User's Question
 Inspect existing charters/databases first—never overwrite active research:
 ```sh

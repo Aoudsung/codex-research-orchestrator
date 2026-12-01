@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.6.0 — Update from the research workspace
+
+- Preview or apply GitHub updates with the installed project updater. Checks report the candidate commit and changed paths. Projects can pin that commit or use an offline bundle.
+- Existing full and skill-only installations keep their component selection. Changed managed files use the installer's backup and rollback path.
+- The compact MCP interface now binds the calling Codex thread, completes collaboration runs through acceptance, reports dispatch blockers and links validation to the checked patches. Independent dispatches start fresh conversations.
+
 ## v1.5.0 — Boost, Swarm and Teamwork
 
 The Lead can open a collaboration from a plain-language request, a named skill, or an Antigravity command chip. Boost assigns a candidate and a fresh challenger. Swarm distributes distinct deliverables through a persistent, addressed board. Teamwork freezes the approved scope, gates dependent milestones and transfers responsibility across sessions. Project-wide Boost applies to new assignments as the team grows. Real members can claim their roles in waves.

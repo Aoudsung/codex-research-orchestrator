@@ -2,7 +2,7 @@
 
 **Start research with one goal. Keep the scientific question, evidence, and next action connected. Bring Claude Code and Antigravity into the work when you need them.**
 
-[Get started](docs/getting-started.md) · [Workbench](docs/workbench.md) · [Changelog](CHANGELOG.md) · [Connect agents](docs/mcp-setup.md) · [Design](docs/design.md) · [Related work](docs/related-work.md) · [MIT License](LICENSE)
+[Get started](docs/getting-started.md) · [Update an existing project](#update-an-existing-project) · [Workbench](docs/workbench.md) · [Changelog](CHANGELOG.md) · [Connect agents](docs/mcp-setup.md) · [Design](docs/design.md) · [Related work](docs/related-work.md) · [MIT License](LICENSE)
 
 Boost, Swarm, and Teamwork are discoverable Codex skills. The Lead selects an authorized workflow, plans it from the real task, and coordinates bound collaborators. The [work-run protocol](skills/codex-research-orchestrator/references/work-modes.md) covers planning, dispatch and resumption. Projects choose eligible collaborators through the [model catalog](runtimes/agent-bridge/docs/model-catalog.md).
 
@@ -15,12 +15,12 @@ Requires **Python 3.11+** for setup. Node.js and external provider accounts are 
 **1. Install the complete bundle into a research workspace.**
 
 ```sh
-git clone https://github.com/Aoudsung/codex-research-orchestrator.git
+git clone --depth 1 https://github.com/Aoudsung/codex-research-orchestrator.git
 cd codex-research-orchestrator
 python3 setup.py install --project ../my-research
 ```
 
-Use a workspace name of your choice. The installer copies the orchestrator, the three collaboration skills, and the bundled bridge files into the chosen workspace. It registers no accounts or global settings and starts no background services. You can move or remove this checkout after installation.
+You can also [download the current ZIP](https://github.com/Aoudsung/codex-research-orchestrator/archive/refs/heads/main.zip), extract it, and run the same Python command from the extracted folder. Use a workspace name of your choice. The installer copies the orchestrator, the three collaboration skills, and the bundled bridge files into the chosen workspace. It registers no accounts or global settings and starts no background services. You can move or remove this checkout after installation.
 
 **2. Open `my-research` in Codex and give it your question.**
 
@@ -40,6 +40,25 @@ Use $codex-research-orchestrator to continue this project.
 Codex checks the current goal, evidence, pending work, and next action before proceeding.
 
 If the skill is not listed, start a new turn in the target workspace; restart the client if necessary. See [the first-run guide](docs/getting-started.md) for manual setup and troubleshooting.
+
+## Update an existing project
+
+From your **research workspace**, run:
+
+```sh
+python3 .research-orchestrator/update.py --check
+python3 .research-orchestrator/update.py
+```
+
+The first command previews the changed components and templates. The second downloads the current GitHub `main` and applies it. Python 3.11+ is sufficient, even after you delete the original clone. To install exactly what you previewed, use the `--revision` command printed by the check. An unchanged installation reports `up-to-date`; an upgrade prints the backup location and any template changes that need review.
+
+**Coming from 1.5.x or earlier?** Download the current ZIP or refresh your framework checkout. From that folder run the following once, substituting the path to your existing research project. It keeps your full or skill-only selection and adds the project updater.
+
+```sh
+python3 setup.py update --project /path/to/my-research --source .
+```
+
+For offline updates, point the project updater's `--source` at an extracted framework folder. [Upgrade details and data preservation](docs/getting-started.md#updating-a-workspace)
 
 ## Choose how the work runs
 
@@ -185,7 +204,7 @@ Claude Code project configuration and Antigravity CLI/IDE workspace configuratio
 
 Provider execution requires the selected CLI and its normal login. [Connection instructions](docs/mcp-setup.md) explain the final trust/reload step and a bounded first exchange.
 
-## Check setup, lint, or upgrade
+## Check setup and lint
 
 From the research workspace:
 
@@ -195,14 +214,6 @@ python3 .agents/skills/codex-research-orchestrator/scripts/research_setup.py doc
 ```
 
 The check is read-only and gives the next useful action. A missing optional bridge or Node installation does not prevent basic research in Codex.
-
-To upgrade, obtain the new complete bundle and run its installer against the existing workspace:
-
-```sh
-python3 setup.py install --project ../my-research --upgrade
-```
-
-Managed replacements are backed up. Unmanaged skills with the same name and locally customized companion skills stay in place and are reported by name. Research records, memory, bridge data, and client configuration are retained. A normal repeat install is a no-op when unchanged.
 
 The installed helper can restore a missing companion without the download. From the workspace, run `python3 .agents/skills/codex-research-orchestrator/scripts/research_setup.py install --project .`. To copy just the installed skill suite into another workspace, use the same helper with `install --project ../another-project --skill-only`. The helper copies the bundled mode files, including their own references, from the installed orchestrator.
 
@@ -214,7 +225,7 @@ The installed helper can restore a missing companion without the download. From 
 | Standalone skill | You want Codex research and memory through the standalone skill installer. Use the complete bundle or an installed suite's helper to install all three mode skills. |
 | Bridge runtime | You already manage skills and want the MCP component separately |
 
-[Download releases](https://github.com/Aoudsung/codex-research-orchestrator/releases/latest). The full bundle includes `setup.py`; the standalone skill includes the same helper under `scripts/research_setup.py`. Native Codex research does not require all three providers.
+[Download the current bundle](https://github.com/Aoudsung/codex-research-orchestrator/archive/refs/heads/main.zip) · [Browse tagged releases](https://github.com/Aoudsung/codex-research-orchestrator/releases). The full bundle includes `setup.py`; the standalone skill includes the same helper under `scripts/research_setup.py`. Native Codex research does not require all three providers.
 
 ## Why this framework exists
 

@@ -22,9 +22,26 @@ Open that project in Codex. Approve project trust or reload the host if it asks,
 
 The full bundle installs the skill in `.agents/skills/codex-research-orchestrator` and optional collaboration files in `.research-orchestrator/runtime/agent-bridge`. It does not set up accounts, connect other agents, or start background services. You can use the research skill without connecting any other provider.
 
-Repeating the installation is safe. To update managed components, run the install command with `--upgrade`. The installer backs them up and preserves your research documents, databases, and project configuration.
+Repeating the installation is safe. After installation, use the updater in your research workspace to get new framework files.
 
 If you installed only the standalone skill, you can start research immediately. Install the full bundle in the same project when you want the optional bridge runtime.
+
+## Updating a workspace
+
+Run these commands in the research workspace you want to update:
+
+```sh
+python3 .research-orchestrator/update.py --check
+python3 .research-orchestrator/update.py
+```
+
+The check downloads the official GitHub archive into a temporary directory, compares the installed components with the candidate, and reports the target version, full commit SHA and planned paths. It makes no changes to the workspace. The apply command checks GitHub `main` again. Use the printed `--revision <full-commit-sha>` to apply the exact candidate you reviewed. Both commands accept `--json`.
+
+The installer retains the project's runtime selection. Changed managed files are backed up under `.research-orchestrator/backups/`. Locally customized companion skills are reported and kept. Project records that use an unmodified built-in template can receive its new version. Customized templates remain in place and pending changes are listed for review. Research databases and client connection settings retain their contents. Restart or reload the client if its tool list still shows the earlier version.
+
+**Older project with no updater.** From a newly extracted current bundle, preview the migration with `python3 setup.py update --source . --project /path/to/project --check`, then remove `--check` to apply it once. Subsequent updates work from the project itself.
+
+**Offline or pinned installation.** Use `python3 .research-orchestrator/update.py --source /path/to/extracted-bundle` for a local 1.6.0-or-newer bundle. Add `--check` for a preview. Use `--revision` for a full commit SHA from the official repository. Older tagged releases retain their original installer.
 
 ## Say what you want to learn
 

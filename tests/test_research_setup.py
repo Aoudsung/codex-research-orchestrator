@@ -14,6 +14,7 @@ import tempfile
 import tomllib
 import unittest
 import uuid
+import zipfile
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
@@ -99,6 +100,89 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
         entries = tomllib.loads((self.project / ".research-orchestrator/mcp/codex.toml").read_text())["mcp_servers"]
         self.assertTrue(Path(entries["cro_claude_code"]["args"][0]).is_file())
+
+    def test_github_update_preview_pin_backup_and_repeat_without_checkout(self):
+        self.initialize()
+        self.connect()
+        user_files = [self.project / p for p in (*setup.RECORDS, ".research-memory/memory.sqlite3", ".codex/config.toml")]
+        original = {p: p.read_bytes() for p in user_files}
+        runtime_file = Path("src/servers/agent-bridge-mcp.mjs")
+        old_code = (self.project / setup.RUNTIME_PATH / runtime_file).read_bytes()
+        candidate = self.bundle / "runtimes/agent-bridge" / runtime_file
+        candidate.write_bytes(old_code + b"\n// updated test bundle\n")
+        revision = "a" * 40
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.comment = revision.encode()
+            for path in self.bundle.rglob("*"):
+                if path.is_file():
+                    archive.write(path, "framework-main/" + path.relative_to(self.bundle).as_posix())
+        shutil.rmtree(self.bundle)
+
+        def download(request, timeout):
+            self.assertIn(timeout, range(1, 61))
+            self.assertTrue(request.full_url.endswith(("refs/heads/main", revision)))
+            return io.BytesIO(payload.getvalue())
+
+        with mock.patch("urllib.request.urlopen", side_effect=download):
+            before = self.snapshot()
+            preview = self.run_cli("update", "--check")
+            self.assertEqual(before, self.snapshot())
+            self.assertEqual(preview["status"], "update-available")
+            self.assertEqual(preview["changed"], [])
+            self.assertIn(str(setup.RUNTIME_PATH), preview["planned_changes"])
+            self.assertIn("--revision " + revision, preview["next_action"])
+            applied = self.run_cli("update", "--revision", revision)
+            self.assertEqual(applied["changed"], preview["planned_changes"])
+            self.assertEqual((self.project / applied["backup"] / setup.RUNTIME_PATH / runtime_file).read_bytes(), old_code)
+            self.assertEqual(self.run_cli("update", "--revision", revision)["status"], "up-to-date")
+            self.assertEqual(json.loads((self.project / setup.RECEIPT_PATH).read_text())["source_commit"], revision)
+        self.assertEqual(original, {p: p.read_bytes() for p in user_files})
+
+    def test_project_launcher_updates_legacy_skill_only_from_local_source(self):
+        self.install("--skill-only")
+        launcher = self.project / setup.UPDATE_PATH
+        launcher.unlink()  # An older install receipt has no project updater.
+        before = self.snapshot()
+        preview = self.run_cli("update", "--source", str(self.bundle), "--check")
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn(str(setup.UPDATE_PATH), preview["planned_changes"])
+        self.run_cli("update", "--source", str(self.bundle))
+        cmd = [sys.executable, str(launcher), "--source", str(self.bundle), "--check", "--json"]
+        completed = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(completed.stdout)["status"], "up-to-date")
+        self.assertFalse((self.project / setup.RUNTIME_PATH).exists())
+
+    def test_update_preserves_custom_launcher_and_busy_installation(self):
+        self.install()
+        launcher = self.project / setup.UPDATE_PATH
+        launcher.write_text("# Local launcher\n")
+        source = self.skill / "SKILL.md"
+        source.write_text(source.read_text() + "\nRelease update.\n")
+        before = self.snapshot()
+        with setup.installation_lock(self.project):
+            self.run_cli("update", "--source", str(self.bundle), code=2)
+        self.assertEqual(before, self.snapshot())
+        result = self.run_cli("update", "--source", str(self.bundle))
+        self.assertEqual(result["launcher_status"], "customized")
+        self.assertEqual(launcher.read_text(), "# Local launcher\n")
+        self.assertEqual(self.run_cli("update", "--source", str(self.bundle), "--check")["status"], "up-to-date")
+
+    def test_update_rejects_missing_project_and_invalid_download_before_changes(self):
+        with mock.patch("urllib.request.urlopen") as download:
+            self.run_cli("update", "--check", code=2)
+            download.assert_not_called()
+        self.install()
+        before = self.snapshot()
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(b"truncated")):
+            self.run_cli("update", code=2)
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.comment = b"a" * 40
+            archive.writestr("framework/setup.py", "raise AssertionError('not executed')")
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(payload.getvalue())):
+            self.run_cli("update", "--revision", "b" * 40, code=2)
+        self.assertEqual(self.snapshot(), before)
 
     def test_standalone_skill_install_and_missing_optional_runtime(self):
         shutil.rmtree(self.bundle / "runtimes")

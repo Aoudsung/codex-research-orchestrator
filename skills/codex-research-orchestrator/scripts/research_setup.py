@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import sqlite3
@@ -35,6 +36,17 @@ COLLABORATION_SKILLS = ("boost", "swarm", "teamwork")
 SKILL_SNAPSHOT_PATH = Path("assets/collaboration-skills")
 RUNTIME_PATH = Path(".research-orchestrator/runtime/agent-bridge")
 RECEIPT_PATH = Path(".research-orchestrator/install.json")
+UPDATE_PATH = Path(".research-orchestrator/update.py")
+UPDATE_LAUNCHER = """#!/usr/bin/env python3
+import runpy
+import sys
+from pathlib import Path
+
+project = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.argv[1:1] = ["update", "--project", str(project)]
+runpy.run_path(str(project / ".agents/skills/codex-research-orchestrator/scripts/research_setup.py"), run_name="__main__")
+"""
 BASELINES_PATH = Path(".research-orchestrator/baselines")
 TEMPLATE_UPDATES_PATH = Path(".research-orchestrator/template-updates.json")
 RECORDS = ("controls.md", "charter.md", "project.md", "state.md")
@@ -396,11 +408,53 @@ def result(command, changed, next_action, **details):
     return dict(command=command, changed=changed, next_action=next_action, **details)
 
 
+@contextlib.contextmanager
+def installation_lock(project):
+    directory = safe_path(project, ".research-orchestrator")
+    directory.mkdir(parents=True, exist_ok=True)
+    with safe_path(project, ".research-orchestrator/install.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise SetupError("Another installation or update is in progress. Retry when it finishes.") from error
+        yield
+
+
+def update(args, project):
+    receipt_file = safe_path(project, RECEIPT_PATH)
+    receipt = read_json(receipt_file) if receipt_file.is_file() else None
+    updater = runpy.run_path(str(Path(__file__).with_name("github_update.py")))
+    return updater["update_project"](args, project, receipt)
+
+
 def install(args, project):
+    lock = contextlib.nullcontext() if args.dry_run else installation_lock(project)
+    with lock:
+        return install_components(args, project)
+
+
+def install_components(args, project):
     skill = source_skill()
     runtime = bundled_runtime(skill)
     mode_skills = collaboration_skill_files(skill)
     components = {SKILL_PATH: (skill, "skill", SKILL_ITEMS)}
+    receipt_file = safe_path(project, RECEIPT_PATH)
+    receipt = read_json(receipt_file) if receipt_file.exists() else None
+    if receipt is not None and (not isinstance(receipt, dict) or receipt.get("name") != NAME):
+        raise SetupError("Unrecognized install receipt; inspect it before installing")
+    previous = receipt.get("components", {}) if receipt else {}
+    if args.keep_components:
+        if not receipt:
+            raise SetupError("A recognized install receipt is required to keep the installed component selection")
+        args.skill_only = str(RUNTIME_PATH) not in previous
+        if not args.skill_only and runtime is None:
+            raise SetupError("This installation requires the full framework bundle")
     if runtime and not args.skill_only:
         components[RUNTIME_PATH] = (runtime, "runtime", RUNTIME_ITEMS)
     for relative, (source, _, _) in components.items():
@@ -409,11 +463,6 @@ def install(args, project):
             continue
         if source == dest or source.is_relative_to(dest) or dest.is_relative_to(source):
             raise SetupError("Source and installation destination overlap; choose another --project")
-    receipt_file = safe_path(project, RECEIPT_PATH)
-    receipt = read_json(receipt_file) if receipt_file.exists() else None
-    if receipt is not None and (not isinstance(receipt, dict) or receipt.get("name") != NAME):
-        raise SetupError("Unrecognized install receipt; inspect it before installing")
-    previous = receipt.get("components", {}) if receipt else {}
     files_by_component = {}
     changed_components = []
     for relative, (source, kind, allowed) in components.items():
@@ -541,12 +590,39 @@ def install(args, project):
         desired_updates_body = json_text({"version": skill_ver, "updates": {}})
         updates_changed = read_text(updates_file) != desired_updates_body
 
+    launcher = safe_path(project, UPDATE_PATH)
+    wanted_launcher = sha256_text(UPDATE_LAUNCHER)
+    previous_launcher = (receipt or {}).get("launcher_sha256")
+    if launcher.exists() and not launcher.is_file():
+        raise SetupError("Expected a regular project update launcher: " + str(launcher))
+    current_launcher = sha256_bytes(launcher.read_bytes()) if launcher.exists() else None
+    replace_launcher = current_launcher != wanted_launcher and current_launcher in {None, previous_launcher}
+    custom_launcher = current_launcher != wanted_launcher and not replace_launcher
     new_receipt = {"name": NAME, "version": skill_ver, "components": installed_components}
+    if not custom_launcher:
+        new_receipt["launcher_sha256"] = wanted_launcher
+    elif previous_launcher:
+        new_receipt["launcher_sha256"] = previous_launcher
+    if args.source_commit and not re.fullmatch(r"[0-9a-f]{40}", args.source_commit):
+        raise SetupError("Invalid source commit SHA")
+    if changed_components and args.source_commit:
+        new_receipt["source_commit"] = args.source_commit
+    elif not changed_components and receipt and receipt.get("source_commit"):
+        new_receipt["source_commit"] = receipt["source_commit"]
     body = json_text(new_receipt)
     receipt_changed = not receipt_file.is_file() or read_text(receipt_file) != body
     changed = [str(path) for path in changed_components]
+    planned = [*changed, *(str(path) for path in auto_upgraded_templates)]
+    if baselines_changed:
+        planned.append(str(BASELINES_PATH))
+    if updates_changed:
+        planned.append(str(TEMPLATE_UPDATES_PATH))
+    if replace_launcher:
+        planned.append(str(UPDATE_PATH))
+    if receipt_changed or changed_components:
+        planned.append(str(RECEIPT_PATH))
     saved = None
-    if changed or receipt_changed or baselines_changed or auto_upgraded_templates or updates_changed:
+    if planned and not args.dry_run:
         project.mkdir(parents=True, exist_ok=True)
         with staging(project) as temporary:
             stage = Path(temporary)
@@ -583,6 +659,11 @@ def install(args, project):
                 incoming_updates.write_text(desired_updates_body, encoding="utf-8", newline="")
                 prepared[TEMPLATE_UPDATES_PATH] = incoming_updates
                 changed.append(str(TEMPLATE_UPDATES_PATH))
+            if replace_launcher:
+                incoming_launcher = stage / "launcher.py"
+                incoming_launcher.write_text(UPDATE_LAUNCHER, encoding="utf-8")
+                prepared[UPDATE_PATH] = incoming_launcher
+                changed.append(str(UPDATE_PATH))
             if receipt_changed or changed_components:
                 incoming = stage / "receipt.json"
                 incoming.write_text(body, encoding="utf-8")
@@ -591,7 +672,8 @@ def install(args, project):
             saved = replace_components(project, prepared, stage, prepared)
     next_action = resume_action(project) if any((project / name).is_file() for name in RECORDS) else cli_command(
         project, "init", "--question", "Your research question")
-    return result("install", changed, next_action,
+    return result("install", [] if args.dry_run else changed, next_action, planned_changes=planned,
+                  previous_version=(receipt or {}).get("version"), launcher_status="customized" if custom_launcher else "managed",
                   version=skill_ver, mode="full-bundle" if RUNTIME_PATH in components else "skill-only",
                   skill=str(project / SKILL_PATH), runtime=str(project / RUNTIME_PATH) if (project / RUNTIME_PATH).is_dir() else None,
                   backup=saved, template_updates=sorted(pending_updates.keys()), collaboration_skills=mode_status,
@@ -1752,6 +1834,7 @@ def parser():
     root.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Print structured output")
     commands = root.add_subparsers(dest="command", required=True)
     for name, description in (("install", "Copy the skill and optional bundled runtime into a project"),
+                              ("update", "Check or update a managed project from GitHub"),
                               ("init", "Create records and memory, or resume an existing workspace"),
                               ("connect", "Prepare project MCP configuration; apply only when requested"),
                               ("doctor", "Inspect readiness without modifying project state"),
@@ -1766,7 +1849,15 @@ def parser():
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Print structured output")
         if name == "install":
             command.add_argument("--upgrade", action="store_true", help="Back up and replace a differing managed installation")
+            command.add_argument("--dry-run", action="store_true", help="Preview managed changes without writing to the project")
+            command.add_argument("--source-commit", help=argparse.SUPPRESS)
+            command.add_argument("--keep-components", action="store_true", help="Keep the installed full or skill-only selection")
             command.add_argument("--skill-only", action="store_true", help="Do not copy the optional runtime")
+        if name == "update":
+            command.add_argument("--check", action="store_true", help="Preview changes without writing to the project")
+            source = command.add_mutually_exclusive_group()
+            source.add_argument("--revision", help="Official GitHub commit SHA (default: current main)")
+            source.add_argument("--source", help="Use an extracted local bundle instead of downloading from GitHub")
         if name == "init":
             command.add_argument("--question", help="User-provided research question, preserved verbatim")
             command.add_argument("--title", help="Short workspace title")
@@ -1812,9 +1903,15 @@ def emit_output(command_name, output, structured):
         print(json_text(output), end="")
         return
     print(f"{command_name}: " + ("changed " + ", ".join(output["changed"]) if output["changed"] else "no files changed"))
-    for key in ("mode", "status", "ok", "error_count", "warning_count", "daemon_status", "exit_code", "generated", "applied", "backup", "basic_research_ready", "note"):
+    for key in ("installed_version", "target_version", "source_commit", "mode", "status", "ok", "error_count", "warning_count", "daemon_status", "exit_code", "generated", "applied", "backup", "basic_research_ready", "note"):
         if key in output and output[key] is not None:
             print(f"{key}: {output[key]}")
+    if output.get("planned_changes") and not output["changed"]:
+        print("Would update: " + ", ".join(output["planned_changes"]))
+    if output.get("launcher_status") == "customized":
+        print("Kept locally customized .research-orchestrator/update.py")
+    if output.get("template_updates"):
+        print("Templates to review: " + ", ".join(output["template_updates"]))
     if "findings" in output:
         for item in output["findings"]:
             print(f"[{item['severity'].upper()}] {item['rule']} {item['path']}: {item['message']}")
@@ -1854,6 +1951,7 @@ def main(argv=None):
             return code
         handlers = {
             "install": install,
+            "update": update,
             "init": init,
             "connect": connect,
             "doctor": doctor,

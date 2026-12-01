@@ -15,6 +15,10 @@ This document instructs any coding agent (Codex, Claude Code, Antigravity, or an
 
 ---
 
+## Updating an installed project
+
+For an update request, run `python3 .research-orchestrator/update.py --check --json` in the user's research workspace. An available update includes a command pinned to the checked GitHub commit. Apply the authorized update, report its backup and any customized templates or companion skills, and use the same revision to confirm `up-to-date`. For older installations, use `python3 setup.py update --source . --project <workspace>` from the current framework bundle. Both paths preserve the existing component selection.
+
 ## Step-by-Step Onboarding Flow
 
 ### Step 1 — Silent Read-Only Probe

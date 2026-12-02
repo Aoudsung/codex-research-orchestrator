@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import path from "node:path";
+import { rootCommandRules } from "./model.mjs";
 import { normalizeReviewPacket } from "../core/review-packet.mjs";
 import { validateWriteRootExclusivity } from "./intake.mjs";
 import { collaborationSessionAttested, expandDynamicCollaborationTrack } from "./collaboration-playbook.mjs";
@@ -108,7 +109,8 @@ function within(root, candidate) {
 }
 
 export function validateCollaborationMemberScope(root, memberTask, steps, permissions) {
-  const allowedRoots = steps.flatMap(step => roots(root, step.writeRoots ?? []));
+  const allowedRoots = steps.flatMap(step => roots(root,
+    step.taskId === null ? step.declaredWriteRoots ?? [] : step.writeRoots ?? []));
   if (roots(memberTask).some(scope => !allowedRoots.some(allowed => within(allowed, scope)))) {
     throw new Error("Member task has write access beyond its assigned step scope");
   }
@@ -122,11 +124,23 @@ export function validateCollaborationMemberScope(root, memberTask, steps, permis
     .some(scope => !approved.some(allowed => within(allowed, scope)))) {
     throw new Error("Member task has read access beyond the approved material");
   }
-  for (const key of ["requestedTools", "allowedCommands"]) {
-    const allowed = permissions[key] ?? [];
-    if (allowed.length && (memberTask.permissions[key] ?? []).some(value => !allowed.includes(value))) {
-      throw new Error(`Member task exceeds the Lead's ${key} scope`);
+  const tools = permissions.requestedTools ?? [];
+  if (tools.length && (memberTask.permissions.requestedTools ?? []).some(value => !tools.includes(value))) {
+    throw new Error("Member task exceeds the Lead's requestedTools scope");
+  }
+  const allowed = new Set(permissions.allowedCommands ?? []);
+  if (!allowed.size) return;
+  const parentRules = rootCommandRules(permissions.readRoots, permissions.writeRoots).filter(rule => allowed.has(rule.command));
+  const childRules = rootCommandRules(memberTask.permissions.readRoots, memberTask.permissions.writeRoots);
+  const permitted = new Set(allowed);
+  for (const child of childRules) {
+    if (parentRules.some(parent => parent.operation === child.operation &&
+        within(path.resolve(root.cwd || ".", parent.root), path.resolve(memberTask.cwd || ".", child.root)))) {
+      permitted.add(child.command);
     }
+  }
+  if ((memberTask.permissions.allowedCommands ?? []).some(command => !permitted.has(command))) {
+    throw new Error("Member task exceeds the Lead's allowedCommands scope");
   }
 }
 
@@ -544,13 +558,19 @@ export function startWorkRun(engine, args) {
   });
 }
 
-function dynamicTask(engine, root, run, member, taskId) {
+function dynamicTask(engine, root, run, member, taskId, deferredSteps = null) {
   const task = engine.repos.getTask(required(taskId, "binding taskId"));
   const binding = task?.metadata?.workRunBinding;
   const belongs = task?.id === root.id || binding?.taskId === root.id && binding.memberId === member.memberId;
+  const workflowStatus = task?.metadata?.workflow?.status;
+  // A worker may finish its ordinary task before its planned role is bound.
+  // Keep that receipt intact; the run still requires a separate step receipt.
+  const canAttachDelivery = deferredSteps && run.collaboration && !binding &&
+    workflowStatus === "delivered" && collaborationSessionAttested(engine, task, root);
   if (!task?.metadata?.workflow || ![root.from_agent, run.leadAgent].includes(task.from_agent) ||
       task.assigned_to !== member.agent || taskSession(task) !== member.conversationId ||
-      terminal.has(task.status) || ["delivered", "completed", "cancelled"].includes(task.metadata.workflow.status) ||
+      terminal.has(task.status) || ["completed", "cancelled"].includes(workflowStatus) ||
+      (workflowStatus === "delivered" && !canAttachDelivery) ||
       (!belongs && (binding || task.metadata.workRun)) || (task.id === root.id && member.taskId !== root.id)) {
     throw new Error(`Binding requires a compatible active task and the exact session for ${member.memberId}`);
   }
@@ -564,7 +584,7 @@ function dynamicTask(engine, root, run, member, taskId) {
     }
     const intake = engine.repos.listTaskEvents({ taskId: root.id, kind: "collaboration_intake", limit: 1 })[0]?.result;
     const permissions = intake?.permissions ?? root.permissions;
-    validateCollaborationMemberScope(root, task, [{ writeRoots: permissions?.writeRoots ?? [] }], permissions);
+    validateCollaborationMemberScope(root, task, deferredSteps ?? [{ writeRoots: permissions?.writeRoots ?? [] }], permissions);
   }
   return task;
 }
@@ -612,10 +632,12 @@ function bindRunMember(engine, task, run, args) {
     throw new Error("A deferred member requires a distinct task and session binding");
   }
   Object.assign(member, { agent: item.agent, conversationId, taskId, joinedAfterSeq: boardHead(engine, task) });
-  const workTask = dynamicTask(engine, task, run, member, taskId);
-  for (const step of run.steps.filter(step => step.memberId === member.memberId)) {
+  const steps = run.steps.filter(step => step.memberId === member.memberId);
+  const workTask = dynamicTask(engine, task, run, member, taskId, steps);
+  for (const step of steps) {
     step.taskId = taskId;
-    step.writeRoots = workScope(workTask, { writeRoots: step.declaredWriteRoots }, step.stepId);
+    const declared = step.declaredWriteRoots === undefined ? undefined : roots(task, step.declaredWriteRoots);
+    step.writeRoots = workScope(workTask, { writeRoots: declared }, step.stepId);
     if (isIndependent(step) && step.writeRoots.length) throw new Error("An independent step must use an authorized read-only task");
     delete step.declaredWriteRoots;
   }

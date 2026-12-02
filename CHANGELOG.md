@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.6.1 — Resume deferred collaboration members
+
+- Bind previously started workers to the file scopes recorded in the approved plan. Preflight-generated filesystem commands can narrow the same operation to an approved child path. Explicit commands and tool restrictions continue to apply.
+- A member that claimed its task and returned a candidate before binding can attach to its original pending role. The worker still submits a versioned evidence receipt for its step, and the Lead retains final acceptance.
+
 ## v1.6.0 — Update from the research workspace
 
 - Preview or apply GitHub updates with the installed project updater. Checks report the candidate commit and changed paths. Projects can pin that commit or use an offline bundle.

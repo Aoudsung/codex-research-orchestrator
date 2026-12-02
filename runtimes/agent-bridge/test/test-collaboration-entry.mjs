@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import { BridgeDatabase } from "../src/core/bridge-db.mjs";
 import { registerBridgeTools } from "../src/core/bridge-tools.mjs";
+import { validateCollaborationMemberScope } from "../src/domain/work-run.mjs";
+import { deriveRootRecommendedCommands } from "../src/domain/model.mjs";
 import { McpStdioServer } from "../src/core/mcp-server.mjs";
 
 function setup(t) {
@@ -172,6 +174,44 @@ test("Swarm reserves separate track scopes and applies a verifier counterexample
   await deliver(workers.get("track-cache").worker, taskId, "track-cache", 2, "cache-repair");
   const checked = await deliver(workers.get("swarm-verify:1").worker, taskId, "swarm-verify:1", 2, "parser-cache-check");
   assert.deepEqual(checked.result.readySteps, ["swarm-integrate"]);
+});
+
+test("deferred writers bind within the declared scope and only a versioned receipt advances the run", async t => {
+  const f = setup(t);
+  const target = "parser's cache.txt";
+  fs.writeFileSync(path.join(f.project, target), "");
+  const { taskId } = await f.lead("collaborate", { action: "open", mode: "swarm", objective: "Inspect parser and cache changes",
+    eventId: "intent", cwd: f.project, writeRoots: [f.project] });
+  const plan = await f.lead("collaborate", { action: "plan", taskId, eventId: "plan",
+    specification: { tracks: [track("parser", "Edit parser", { writeRoots: [target] }), track("cache", "Review cache")] } });
+  const role = plan.roleBriefs.find(r => r.memberId === "track-parser");
+  const { run } = await f.lead("collaborate", { action: "start", taskId, eventId: "start" });
+  const { memberTaskId, worker } = await f.provision(taskId, role);
+  const received = await worker("complete_task", { taskId: memberTaskId, result: "Candidate available for review" });
+  assert.equal(received.task.metadata.workflow.status, "delivered");
+  const bound = await f.bind(taskId, run, role, memberTaskId);
+  const step = bound.run.steps.find(s => s.stepId === role.stepId);
+  assert.deepEqual(step.writeRoots, [path.join(f.project, target)]);
+  assert.equal(step.status, "ready");
+  assert.ok(!step.receipt);
+  await deliver(worker, taskId, step.stepId, step.version, "versioned-delivery");
+  const resumed = await f.lead("collaborate", { action: "resume", taskId });
+  assert.equal(resumed.run.steps.find(s => s.stepId === role.stepId).receipt.receiptId, "versioned-delivery");
+});
+
+test("scoped preflight commands inherit only the same operation on covered roots", () => {
+  const root = { cwd: "/repo" };
+  const step = { taskId: null, writeRoots: [], declaredWriteRoots: ["src/b"] };
+  const permissions = { writeRoots: ["src"], allowedCommands: deriveRootRecommendedCommands([], ["src"]) };
+  const child = { cwd: "/repo/src", permissions: { writeRoots: ["b"], allowedCommands: deriveRootRecommendedCommands([], ["b"]) } };
+  const bind = (steps, grants = permissions) => validateCollaborationMemberScope(root, child, steps, grants);
+  bind([step]);
+  assert.throws(() => bind([{ ...step, declaredWriteRoots: ["src/b-other"] }]), /assigned step scope/);
+  assert.throws(() => bind([{ ...step, declaredWriteRoots: [] }]), /assigned step scope/);
+  assert.throws(() => bind([step], { ...permissions, allowedCommands: ["find src -type f"] }), /allowedCommands/);
+  child.permissions.allowedCommands.push("run-unlisted-tests");
+  assert.throws(() => bind([step]), /allowedCommands/);
+  assert.deepEqual(deriveRootRecommendedCommands(["a b"], []), ["find 'a b' -type f"]);
 });
 
 test("Teamwork stalls dependent work on separate current milestone checks", async t => {

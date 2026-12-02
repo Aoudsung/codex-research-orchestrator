@@ -737,23 +737,24 @@ export function computePatchApplyOrder(patches = []) {
 const canonicalStringSet = (values) =>
   [...new Set((Array.isArray(values) ? values : []).map(String))].sort();
 
-/**
- * Derive default filesystem inspection/creation shell commands from readRoots and writeRoots.
- * Single source of truth shared between preflight generation and task-reuse scope verification.
- * @param {string[]} [readRoots]
- * @param {string[]} [writeRoots]
- * @returns {string[]}
- */
+// Keep the operation and literal root alongside the display command so binding
+// can narrow a preflight recommendation without parsing arbitrary shell text.
+export function rootCommandRules(readRoots = [], writeRoots = []) {
+  function rule(operation, root) {
+    const operand = /^[-!(]/u.test(root) ? "./" + root : root;
+    const literal = /^[\p{L}\p{N}_.\/:@%+=,-]+$/u.test(operand) ? operand :
+      "'" + operand.replaceAll("'", "'\\''") + "'";
+    const command = operation === "find" ? `find ${literal} -type f` : `mkdir -p ${literal}`;
+    return { operation, root, command };
+  }
+  const rules = [];
+  for (const root of Array.isArray(readRoots) ? readRoots : []) rules.push(rule("find", root));
+  for (const root of Array.isArray(writeRoots) ? writeRoots : []) rules.push(rule("mkdir", root), rule("find", root));
+  return rules;
+}
+
 export function deriveRootRecommendedCommands(readRoots = [], writeRoots = []) {
-  const recommended = [];
-  for (const r of Array.isArray(readRoots) ? readRoots : []) {
-    recommended.push(`find ${r} -type f`);
-  }
-  for (const w of Array.isArray(writeRoots) ? writeRoots : []) {
-    recommended.push(`mkdir -p ${w}`);
-    recommended.push(`find ${w} -type f`);
-  }
-  return recommended;
+  return rootCommandRules(readRoots, writeRoots).map(rule => rule.command);
 }
 
 /**

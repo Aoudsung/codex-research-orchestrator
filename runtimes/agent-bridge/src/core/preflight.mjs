@@ -14,6 +14,9 @@ import { normalizeReviewPacket } from "./review-packet.mjs";
 export { normalizeModelId, verifyModelMatch };
 
 export function captureWorkRunExecution(engine, task, runtime, stepId) {
+  if (task?.metadata?.writeExecution && !["codex-dispatch", "claude-code-dispatch", "antigravity-dispatch"].includes(runtime)) {
+    throw new Error("A supervised writer must execute through bridge_dispatch");
+  }
   if (!task?.metadata?.workRunBinding && !task?.metadata?.workRun) return null;
   const { run, step, member } = assertWorkRunTaskReady(engine, task, { stepId: stepId ?? undefined });
   const independent = step.kind === "independent";

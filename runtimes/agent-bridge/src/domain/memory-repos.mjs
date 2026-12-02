@@ -110,6 +110,7 @@ export class MemoryRepositories {
   }
 
   listTasks({
+    writersOnly = false,
     cwd = null,
     assignedTo = null,
     fromAgent = null,
@@ -118,6 +119,8 @@ export class MemoryRepositories {
     limit = 50,
   } = {}) {
     let items = [...this._state.tasks.values()];
+    if (writersOnly) items = items.filter(t => (t.permissions?.writeRoots ?? t.metadata?.writeRoots)?.length &&
+      (t.metadata?.writeExecution ? t.metadata.writeExecution.state !== "idle" : !["completed","failed","cancelled"].includes(t.status)));
     if (cwd) items = items.filter(task => taskInWorkspace(task.cwd, cwd));
     if (assignedTo && assignedTo !== "*") {
       items = items.filter((t) => t.assigned_to === assignedTo);

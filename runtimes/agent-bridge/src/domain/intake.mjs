@@ -1,4 +1,5 @@
 import path from "node:path";
+import fs from "node:fs";
 import { getExplicitPiRoute } from "./dispatch-planner.mjs";
 import {
   BridgeUserError,
@@ -214,8 +215,23 @@ export function stripNegatedProhibitionLines(text = "") {
 function normalizeRootPath(cwd, root) {
   const raw = String(root ?? "").trim();
   if (!raw) return "";
-  if (path.isAbsolute(raw)) return path.normalize(raw);
-  return cwd ? path.resolve(cwd, raw) : path.normalize(raw);
+  if (!cwd && !path.isAbsolute(raw)) return path.normalize(raw);
+  const absolute = path.resolve(cwd || ".", raw);
+  let ancestor = absolute;
+  while (true) {
+    try {
+      return path.join(fs.realpathSync.native(ancestor), path.relative(ancestor, absolute));
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      // A dangling link has no verified physical target.
+      if (fs.lstatSync(ancestor, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error("Write scope contains a dangling link: " + ancestor);
+      }
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) throw error;
+      ancestor = parent;
+    }
+  }
 }
 
 function rootsOverlap(a, b) {
@@ -439,7 +455,8 @@ export function validateWriteRootExclusivity({
 
   for (const active of existingTasks || []) {
     if (!active || active.id === taskId) continue;
-    if (["completed", "failed", "cancelled"].includes(active.status)) continue;
+    const writer = active.metadata?.writeExecution;
+    if (writer ? writer.state === "idle" : ["completed", "failed", "cancelled"].includes(active.status)) continue;
 
     const existingRootsRaw = Array.isArray(active.permissions?.writeRoots)
       ? active.permissions.writeRoots
@@ -448,7 +465,7 @@ export function validateWriteRootExclusivity({
 
     const existingSession = active.bound_conversation_id || active.required_conversation_id || null;
     const sameWorkerSession =
-      !strict &&
+      !writer && !strict &&
       assignedTo &&
       active.assigned_to === assignedTo &&
       incomingSession &&

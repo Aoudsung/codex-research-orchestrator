@@ -162,7 +162,7 @@ export function claimCollaborationSession(engine, args, actor) {
       throw new Error("Collaboration session bootstrap requires a task within the Lead's project");
     }
     const claimed = engine.claimTask({
-      taskId: task.id, agent: actor.actorAgent, conversationId: actor.actorSessionId,
+      taskId: task.id, agent: actor.actorAgent, conversationId: actor.actorSessionId, attestOnly: true,
       model: args.model || null, effort: args.effort || null,
     });
     record(engine, claimed, "collaboration_session", root.id, actor, actor);

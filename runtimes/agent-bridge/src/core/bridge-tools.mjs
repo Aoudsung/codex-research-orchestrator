@@ -566,6 +566,7 @@ export function registerBridgeTools(
         type: "object",
         additionalProperties: false,
         properties: {
+          supervisedWrites: { type: "boolean" },
           taskId: { type: "string" },
           title: { type: "string" },
           prompt: { type: "string" },
@@ -675,6 +676,7 @@ export function registerBridgeTools(
     });
 
     const createTask = () => bridgeDb.createTask({
+      supervisedWrites: args.supervisedWrites,
       workMode: args.workMode,
       workPlan: args.workPlan,
       ...actor,

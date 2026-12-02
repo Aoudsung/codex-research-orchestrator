@@ -838,6 +838,7 @@ export class SqliteStore {
   }
 
   listTasks({
+    writersOnly = false,
     cwd = null,
     assignedTo = null,
     fromAgent = null,
@@ -847,6 +848,10 @@ export class SqliteStore {
   } = {}) {
     const conditions = [];
     const params = [];
+    if (writersOnly) {
+      conditions.push("COALESCE(json_array_length(permissions_json,'$.writeRoots'),json_array_length(metadata_json,'$.writeRoots'),0)>0");
+      conditions.push("(json_extract(metadata_json,'$.writeExecution.state') IN ('running','exited') OR (json_extract(metadata_json,'$.writeExecution') IS NULL AND status NOT IN ('completed','failed','cancelled')))");
+    }
     if (cwd) {
       conditions.push("cwd IN (SELECT cwd FROM tasks GROUP BY cwd HAVING bridge_in_workspace(cwd, ?))");
       params.push(cwd);

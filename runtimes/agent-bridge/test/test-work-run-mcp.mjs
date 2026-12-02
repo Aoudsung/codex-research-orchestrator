@@ -28,11 +28,14 @@ function fixture(t) {
   const dbPath = path.join(project, '.agent-bridge', 'bridge.sqlite');
   fs.mkdirSync(path.dirname(dbPath));
   const connections = [];
-  t.after(() => {
-    for (const db of connections) {
+  function closeConnections() {
+    for (const db of connections.splice(0)) {
       db.stopCrossProcessWatcher();
       db.db.close();
     }
+  }
+  t.after(() => {
+    closeConnections();
     fs.rmSync(project, { recursive: true, force: true });
   });
   setEnvironment(t, {
@@ -84,7 +87,7 @@ function fixture(t) {
       return output;
     };
   }
-  return { project, connect, openDatabase };
+  return { project, connect, openDatabase, closeConnections };
 }
 
 async function startRun({ project, connect }, { taskId, steps, requirements, workMode = 'auto' }) {
@@ -427,4 +430,103 @@ test('budget-limited acceptance preserves open requirements and stops pending wo
   assert.equal(after.acceptance.requirementEvidence[0].assessment, 'insufficient');
   assert.deepEqual(after.readySteps, []);
   assert.equal((await run.lead('accept_task_delivery', request)).result.duplicate, true);
+});
+
+test('one-file writer handoff survives receipt-before-exit, repair and restart', {skip: process.platform === 'win32'}, async t => {
+  const { project, connect, openDatabase, closeConnections } = fixture(t);
+  const lead = connect('lead');
+  const file = path.join(project, 'x.txt');
+  fs.writeFileSync(file, 'candidate');
+  const root = 'handoff';
+  for (const id of ['A', 'B', 'R']) {
+    await lead('create_task', { taskId: id, prompt: 'Review the candidate', assignedTo: 'codex', cwd: project,
+      requiredConversationId: id, deliveryMode: id === 'R' ? 'read_only' : 'direct', autoWakeup: false,
+      writeRoots: id === 'R' ? [] : [file], supervisedWrites: id !== 'R' });
+  }
+  await lead('create_task', { taskId: root, prompt: 'Hand off the candidate', cwd: project, assignedTo: 'codex',
+    requiredConversationId: 'lead', workMode: 'milestone', autoWakeup: false, workPlan: {
+      members: ['A', 'B', 'R'].map(id => ({ memberId: id, agent: 'codex', conversationId: id, taskId: id })),
+      steps: [{stepId:'author',memberId:'A',writeRoots:[file]},
+        {stepId:'integrate',memberId:'B',writeRoots:[file],dependsOn:['author']},
+        {stepId:'check',memberId:'R',kind:'review',writeRoots:[file],dependsOn:['integrate']}],
+    } });
+  const db = openDatabase(), other = openDatabase();
+  const acquire = (engine, taskId, stepId, stepVersion, attemptId) => engine.beginWriterAttempt({
+    taskId, runId:root, stepId, stepVersion, attemptId });
+  const submit = (member, stepId, receiptId, extra = {}) => connect(member, {profile:'worker'})('submit_task_receipt', {
+    taskId:root, runId:root, operation:'work_step', stepId, stepVersion:1, receiptId, outcome:'delivered',
+    summary:'Verified candidate', evidenceRefs:['file:x.txt'], ...extra });
+  // A local executable gives the test control of the real CLI-close boundary.
+  // No provider binary, model credentials or network access are used.
+  const fake = path.join(project, 'local-cli');
+  fs.writeFileSync(fake, `#!/bin/sh
+echo running > x.txt
+while test "$(cat x.txt)" = running; do sleep 0.02; done
+case " $* " in *" B "*) sid=B;; *) sid=A;; esac
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$sid"
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"candidate"}}'
+`, {mode:0o700});
+  setEnvironment(t,{CODEX_BIN:fake});
+  const dispatch = connect('lead',{profile:'compact'});
+  const executing = dispatch('dispatch',{action:'exec',target:'codex',taskId:'A',sessionId:'A',prompt:'Run candidate',timeoutMs:6000});
+  const deadline = Date.now()+4000;
+  try {
+    while (fs.readFileSync(file,'utf8').trim() !== 'running' && Date.now()<deadline) {
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert.equal(fs.readFileSync(file,'utf8').trim(),'running');
+    await submit('A','author','author-v1');
+    const denied = await connect('lead',{profile:'compact'})('dispatch', {action:'exec', target:'codex',
+      taskId:'B', prompt:'Integrate candidate'}, {expectError:true});
+    assert.equal(denied.errorCode, 'WRITE_ROOT_CONFLICT');
+    const blocked = await connect('lead',{profile:'compact'})('status',{action:'task',taskId:'B'});
+    assert.equal(blocked.nextAction.action,'wait_for_writer');
+    assert.equal(blocked.blockedBy.conflictingTaskId,'A');
+    assert.equal(other.engine.finishWriterAttempt('A','wrong-attempt'), false);
+  } finally {
+    fs.writeFileSync(file,'exit');
+    await executing;
+  }
+  assert.equal(db.getTaskById('A').metadata.writeExecution.state,'idle');
+  const background = await dispatch('dispatch', {action:'exec',target:'codex',taskId:'B',
+    prompt:'Integrate candidate',waitForCompletion:false,timeoutMs:6000});
+  assert.equal(background.asyncDispatched,true);
+  const launchedBy = Date.now()+4000;
+  while (fs.readFileSync(file,'utf8').trim() !== 'running' && Date.now()<launchedBy) {
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert.equal(fs.readFileSync(file,'utf8').trim(),'running');
+  const integrated = await submit('B','integrate','integrate-v1');
+  assert.deepEqual(integrated.result.readySteps, ['check']);
+  const run = (await lead('get_task_overview',{taskId:root})).workRun;
+  assert.deepEqual(stepIn(run,'check').writeRoots, []);
+  assert.equal(run.acceptance, null);
+  const correction = {outcome:'counterexample',counterexample:{stepId:'author',description:'Revise the candidate',evidenceRefs:['file:x.txt']}};
+  await submit('R','check','repair',correction);
+  closeConnections();
+  const restarted = openDatabase();
+  assert.throws(() => acquire(restarted.engine,'A','author',2,'a2'), /Write-root conflict/);
+  fs.writeFileSync(file,'exit');
+  const closedBy = Date.now()+4000;
+  while (restarted.getTaskById('B').metadata.inFlightSessionId && Date.now()<closedBy) {
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert.equal(restarted.getTaskById('B').metadata.writeExecution.state,'idle');
+  acquire(restarted.engine,'A','author',2,'a2');
+  restarted.engine.startWriterProcess('A','a2');
+  assert.throws(() => restarted.engine.startWriterProcess('A','a2'), /not awaiting launch/);
+  assert.equal(restarted.engine.finishWriterAttempt('A','a1'), false);
+  assert.equal((await submit('R','check','repair',correction)).result.duplicate,true);
+  assert.equal((await submit('A','author','late-v1')).result.staleForTransition,true);
+  assert.equal(restarted.engine.finishWriterAttempt('A','a2'),true);
+  await submit('A','author','author-v2',{stepVersion:2});
+  acquire(restarted.engine,'B','integrate',2,'b2');
+});
+
+test('supervised group exit is unconfirmed while a descendant still runs', {skip:process.platform === 'win32'}, async () => {
+  const { runCommand } = await import('../src/core/process-runner.mjs');
+  const program = "require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},1500)'],{stdio:'ignore'}).unref()";
+  const result = await runCommand({command:process.execPath,args:['-e',program],superviseGroup:true,timeoutMs:5000});
+  assert.equal(result.ok,true);
+  assert.equal(result.groupExited,false);
 });

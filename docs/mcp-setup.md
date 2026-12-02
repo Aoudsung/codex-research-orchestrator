@@ -46,6 +46,10 @@ On the compact interface, open an authorized workflow with `bridge_collaborate(a
 
 A new dispatch starts a fresh conversation. Pass the original task or session ID to continue the same work. Explicit `reuseWarmSession=true` permits reuse of a compatible idle conversation for related work. When preflight blocks execution, fix the reported condition and retry the original task. A reply with `replyTo` returns to the sender. Record patch checks with `bridge_deliver(action="validate", taskId=..., patchId=..., passed=..., applied=...)`. Omitted results are recorded as unknown. To accept a work run, supply its current `runVersion` and the `requirementEvidence` for the delivered version.
 
+A step's declared write roots cap the member's scope. For evidence-only integration, create its child with `deliveryMode="read_only"` and empty `writeRoots`. Its evidence and acceptance requirements still apply.
+
+For sequential writers controlled exclusively by a local POSIX CLI, set `supervisedWrites=true` on each protocol 2 child at creation, bind it to the run, and execute it with `bridge_dispatch`. Each attempt claims its paths transactionally. The writer uses a one-shot process group. After a current evidence receipt and confirmed group exit, another step can take the same paths. A repair must obtain a new attempt for the new step version. Inspect `bridge_status(action="task", taskId=...)` for `writeExecution`. Detached submission via the bridge is supported. Use conservative native reservations for independently launched hosts, remote execution, and writers that can escape the supervised process group. Existing writable tasks keep their original reservations. A missing exit confirmation retains ownership.
+
 Legacy per-peer setup (generates separate `cro_<peer>` adapters with `lead`/`exec_only` deduplication):
 
 ```sh

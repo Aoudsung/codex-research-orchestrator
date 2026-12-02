@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.6.2 — Scoped integration and supervised writer handoff
+
+Read-only members can integrate evidence under a broader approved step. Local supervised CLI writers can hand overlapping paths to dependent steps after versioned delivery and confirmed process-group exit. Pending tasks, active attempts, stale receipts and repairs are covered by a single-file SQLite regression with a local stand-in executable.
+
 ## v1.6.1 — Resume deferred collaboration members
 
 - Bind previously started workers to the file scopes recorded in the approved plan. Preflight-generated filesystem commands can narrow the same operation to an approved child path. Explicit commands and tool restrictions continue to apply.

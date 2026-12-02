@@ -451,9 +451,10 @@ export class BridgeEngine {
     contract = null,
     protocolVersion = null,
     planId = null,
-    workMode, workPlan, actorAgent, actorSessionId,
+    workMode, workPlan, actorAgent, actorSessionId, supervisedWrites,
   }) {
     return this.repos.atomic(() => {
+      if (metadata?.writeExecution !== undefined) throw new Error("Write attempts are executor-managed");
       if (metadata?.workRun !== undefined || metadata?.workRunBinding !== undefined) {
         throw new Error("Work run metadata is managed by the bridge. Provide workMode and workPlan.");
       }
@@ -480,6 +481,7 @@ export class BridgeEngine {
           };
           const normCwd = (v) =>
             typeof v === "string" && v.length > 1 ? v.replace(/\/+$/, "") : v;
+          check("supervisedWrites", supervisedWrites, Boolean(existing.metadata?.writeExecution));
           check("fromAgent", fromAgent, existing.from_agent);
           check("assignedTo", assignedTo, existing.assigned_to);
           check("cwd", normCwd(cwd), normCwd(existing.cwd));
@@ -720,7 +722,11 @@ export class BridgeEngine {
         permissions: mergedPermissions,
         policyFlags,
       });
-      validateWriteRootExclusivity({
+      if (supervisedWrites && (protocolVersion !== 2 || !mergedPermissions.writeRoots?.length ||
+          mergedMetadata.deliveryMode !== "direct" || workPlan || workMode)) {
+        throw new Error("Supervised writes require a protocol 2 direct-delivery child with declared writeRoots");
+      }
+      if (!supervisedWrites && mergedPermissions.writeRoots?.length) validateWriteRootExclusivity({
         taskId: id,
         cwd: cwd || this.defaultCwd() || "",
         assignedTo,
@@ -728,7 +734,7 @@ export class BridgeEngine {
         boundConversationId: boundConv,
         permissions: mergedPermissions,
         metadata: mergedMetadata,
-        existingTasks: this.repos.listTasks({ limit: 500 }),
+        existingTasks: this.repos.listTasks({ writersOnly: true, limit: Number.MAX_SAFE_INTEGER }),
         strict: Boolean(policyFlags.strictWriteLocks || mergedMetadata.strictWriteLocks),
       });
       validateResearchTaskDiscipline({
@@ -766,6 +772,7 @@ export class BridgeEngine {
         session_id: boundConv,
         metadata: {
           ...mergedMetadata,
+          ...(supervisedWrites && { writeExecution: { state: "idle" } }),
           ...(cognitiveProfile ? { cognitiveProfile } : {}),
         },
         created_at: now,
@@ -985,6 +992,7 @@ export class BridgeEngine {
     actualEffort = null,
     actualChannel = null,
     customAliases = null,
+    attestOnly = false, attemptId = null,
   }) {
     return this.repos.atomic(() => {
       let targetId = taskId;
@@ -995,6 +1003,10 @@ export class BridgeEngine {
 
       const existing = this.repos.getTask(targetId);
       if (!existing) return null;
+      const writer = existing.metadata?.writeExecution;
+      if (writer && !attestOnly && (writer.state !== "running" || writer.attemptId !== attemptId)) {
+        throw new Error("Use bridge_dispatch to start a supervised write attempt");
+      }
       assertWorkRunTaskReady(this, existing);
 
       if (existing.assigned_to !== agent) {
@@ -2106,6 +2118,9 @@ export class BridgeEngine {
       if (this.getControlState().paused) {
         return { claimed: false, reason: "bridge_paused" };
       }
+      if (this.repos.getTask(taskId)?.metadata?.writeExecution) {
+        return { claimed: false, reason: "supervised_dispatch_required" };
+      }
       const route = this.repos.getRoute(taskId, toAgent);
       if (!route || !route.enabled) {
         return { claimed: false, reason: "route_disabled_or_missing" };
@@ -3018,6 +3033,71 @@ export class BridgeEngine {
       }
     }
     return null;
+  }
+
+  assertWriterAvailable(task) {
+    validateWriteRootExclusivity({
+      taskId: task.id, cwd: task.cwd, permissions: task.permissions, strict: true,
+      existingTasks: this.repos.listTasks({ writersOnly: true, limit: Number.MAX_SAFE_INTEGER }),
+    });
+  }
+
+  beginWriterAttempt({ taskId, runId, stepId, stepVersion, attemptId }) {
+    return this.repos.atomic(() => {
+      const task = this.repos.getTask(taskId);
+      const writer = task?.metadata?.writeExecution;
+      if (!writer || !runId || !attemptId || !stepId) throw new Error("A supervised write task, step and attempt are required");
+      const current = assertWorkRunTaskReady(this, task, { stepId });
+      if (current?.run.runId !== runId || current.step.version !== stepVersion ||
+          ["completed", "failed", "cancelled"].includes(task.status)) throw new Error("Stale writer admission");
+      if (writer.state === "running" || writer.attemptId === attemptId) throw new Error("Write attempt already admitted");
+      this.assertWriterAvailable(task);
+      const writeExecution = { state: "running", runId, stepId, stepVersion, attemptId };
+      this.repos.putTask({ ...task, metadata: { ...task.metadata, writeExecution }, updated_at: this._nowIso() });
+    });
+  }
+
+  startWriterProcess(taskId, attemptId) {
+    const started = this.repos.atomic(() => {
+      const task = this.repos.getTask(taskId);
+      const writer = task?.metadata?.writeExecution;
+      if (writer?.state !== "running" || writer.attemptId !== attemptId || writer.launched) {
+        throw new Error("Write attempt is not awaiting launch");
+      }
+      const run = this.repos.getTask(writer.runId)?.metadata?.workRun;
+      const step = run?.steps.find(item => item.stepId === writer.stepId);
+      if (step?.status !== "ready" || step.version !== writer.stepVersion || step.taskId !== taskId) {
+        this.finishWriterAttempt(taskId, attemptId); // This attempt never spawned a process.
+        return false;
+      }
+      this.repos.putTask({ ...task, metadata: { ...task.metadata, writeExecution: { ...writer, launched: true } },
+        updated_at: this._nowIso() });
+      return true;
+    });
+    if (!started) throw new Error("Step changed before the writer process started");
+  }
+
+  finishWriterAttempt(taskId, attemptId) {
+    return this.repos.atomic(() => {
+      const task = this.repos.getTask(taskId);
+      const writer = task?.metadata?.writeExecution;
+      if (!writer || writer.state !== "running" || writer.attemptId !== attemptId) return false;
+      const writeExecution = { ...writer, state: "exited" };
+      this.repos.putTask({ ...task, metadata: { ...task.metadata, writeExecution }, updated_at: this._nowIso() });
+      this.releaseExitedWriter(taskId, this.repos.getTask(writer.runId)?.metadata?.workRun);
+      return true;
+    });
+  }
+
+  // Called inside the receipt/exit transaction, whichever arrives last.
+  releaseExitedWriter(taskId, run) {
+    const task = this.repos.getTask(taskId);
+    const writer = task?.metadata?.writeExecution;
+    if (writer?.state !== "exited" || !run || run.runId !== writer.runId) return;
+    const step = run.steps.find(item => item.stepId === writer.stepId);
+    if (!run.acceptance && step?.taskId === taskId && step.version === writer.stepVersion && !step.receipt) return;
+    const writeExecution = { ...writer, state: "idle" };
+    this.repos.putTask({ ...task, metadata: { ...task.metadata, writeExecution }, updated_at: this._nowIso() });
   }
 
   setTaskInFlightSession({

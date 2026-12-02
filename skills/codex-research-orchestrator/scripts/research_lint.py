@@ -615,7 +615,10 @@ def _check_bridge_tasks(project: Path, findings: list[dict], checked: list[str])
         if not cols or "id" not in cols or "status" not in cols:
             return
         wanted = [c for c in ("id", "from_agent", "assigned_to", "status", "prompt", "cwd", "permissions_json", "required_model", "metadata_json") if c in cols]
-        rows = conn.execute(f"SELECT {', '.join(wanted)} FROM tasks WHERE status NOT IN ('completed', 'failed', 'cancelled')").fetchall()
+        active = "status NOT IN ('completed', 'failed', 'cancelled')"
+        if "metadata_json" in cols:
+            active += " OR CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.writeExecution.state') IN ('running','exited') END"
+        rows = conn.execute(f"SELECT {', '.join(wanted)} FROM tasks WHERE {active}").fetchall()
 
         active_roots: list[tuple[str, Path, list[str]]] = []
         for row in rows:
@@ -639,7 +642,8 @@ def _check_bridge_tasks(project: Path, findings: list[dict], checked: list[str])
 
             if write_roots:
                 base = Path(rec.get("cwd") or project)
-                active_roots.append((tid, base, [str(r) for r in write_roots if r]))
+                if (meta.get("writeExecution") or {}).get("state") != "idle":
+                    active_roots.append((tid, base, [str(r) for r in write_roots if r]))
                 if role in {"coordinator", "lead", "lead_researcher", "orchestrator"} or meta.get("coordinationOnly") is True:
                     findings.append(
                         _finding(

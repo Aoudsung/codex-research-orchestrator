@@ -47,7 +47,7 @@ import {
   parseClaudeJsonOutput,
   parseCodexOutput,
 } from "./async-cli-worker.mjs";
-import { resolveBinary, runCommand } from "./process-runner.mjs";
+import { resolveBinary, runTaskCommand } from "./process-runner.mjs";
 import {
   claimCollaborationSession,
   acceptDelivery,
@@ -528,6 +528,7 @@ export function registerCompoundBridgeTools(
           forbiddenOperations: { type: "array", items: { type: "string" } },
           contextFiles: { type: "array", items: { type: "string" } },
           configOverrides: { type: "array", items: { type: "string" } },
+          supervisedWrites: { type: "boolean" },
           blind: { type: "boolean" },
           reuseWarmSession: { type: "boolean" },
           waitForCompletion: { type: "boolean" },
@@ -548,6 +549,10 @@ export function registerCompoundBridgeTools(
           autoWakeup: args.autoWakeup ?? false });
       }
       const original = args.taskId ? bridgeDb.getTaskById(args.taskId) : null;
+      if (args.supervisedWrites !== undefined) throw new Error("Select supervisedWrites when creating the member task");
+      if (original?.metadata?.deliveryMode === "read_only" && args.deliveryMode && args.deliveryMode !== "read_only") {
+        throw new Error("Dispatch cannot widen the task's read-only delivery mode");
+      }
       if (original && args.target && args.target !== "auto" && action !== "plan_only" &&
           args.target !== (original.metadata?.executor || original.assigned_to)) {
         throw new Error("Dispatch target differs from the existing task owner");
@@ -713,6 +718,15 @@ export function registerCompoundBridgeTools(
       if (!binSpec) throw new Error(`Unsupported dispatch target '${selectedTarget}'`);
       const binary = resolveBinary(binSpec[0], binSpec[1]);
       const execution = captureWorkRunExecution(bridgeDb.engine, original, `${selectedTarget}-dispatch`, args.stepId);
+      const supervised = Boolean(original?.metadata?.writeExecution);
+      if (supervised && (!execution || !["exec","resume"].includes(action) || process.platform === "win32")) {
+        throw new Error("Supervised writes require a bound work-run step and a local POSIX process group");
+      }
+      if (supervised && (args.completeTaskOnExit || deliveryMode !== "direct" || (args.cwd && path.resolve(args.cwd) !== path.resolve(original.cwd)) ||
+          (args.sessionId && args.sessionId !== execution.memberSessionId) || args.sandbox === "danger-full-access" ||
+          args.readRoots || args.writeRoots || args.configOverrides || args.permissionMode === "bypassPermissions")) {
+        throw new Error("Use the bound session, workspace and task permissions. Supervised steps require a separate evidence receipt.");
+      }
       const blind = isBlindTask(original, execution, args);
       if (args.reuseWarmSession === true && blind) {
         throw new Error("Warm session reuse is prohibited on blind-isolated or independent tasks.");
@@ -776,9 +790,9 @@ export function registerCompoundBridgeTools(
       const explicitSessionId =
         action === "fork"
           ? null
-          : args.sessionId || taskRecord.bound_conversation_id || null;
+          : args.sessionId || taskRecord.bound_conversation_id || (supervised ? execution.memberSessionId : null);
       const allowWarmLookup =
-        !blind &&
+        !supervised && !blind &&
         action !== "fork" &&
         args.reuseWarmSession === true &&
         !explicitSessionId;
@@ -861,29 +875,33 @@ export function registerCompoundBridgeTools(
           isolationMode,
         };
 
-        bridgeDb.claimTask({
-          taskId: taskRecord.id,
-          agent: selectedTarget,
-          conversationId: explicitSessionId,
-          model: selectedModel,
-        });
-        bridgeDb.recordSessionPrefixContract({
-          taskId: taskRecord.id,
-          agent: selectedTarget,
-          sessionId: resumeSessionId,
-          contract: prefixContract,
-        });
-
-        if (args.autoWakeup && actorSessionId) {
-          bridgeDb.configureWakeupRoute({
+        bridgeDb.engine.repos.atomic(() => {
+          if (supervised) bridgeDb.engine.beginWriterAttempt({taskId: taskRecord.id, attemptId, ...execution.workRun});
+          bridgeDb.claimTask({
             taskId: taskRecord.id,
-            toAgent: callerAgent,
-            targetSessionId: actorSessionId,
-            driver: args.wakeupDriver || "manual",
-            cwd,
-            enabled: true,
+            attemptId,
+            agent: selectedTarget,
+            conversationId: explicitSessionId,
+            model: selectedModel,
           });
-        }
+          bridgeDb.recordSessionPrefixContract({
+            taskId: taskRecord.id,
+            agent: selectedTarget,
+            sessionId: resumeSessionId,
+            contract: prefixContract,
+          });
+
+          if (args.autoWakeup && actorSessionId) {
+            bridgeDb.configureWakeupRoute({
+              taskId: taskRecord.id,
+              toAgent: callerAgent,
+              targetSessionId: actorSessionId,
+              driver: args.wakeupDriver || "manual",
+              cwd,
+              enabled: true,
+            });
+          }
+        });
       } catch (setupErr) {
         bridgeDb.clearTaskInFlightSession({ taskId: taskRecord.id, attemptId });
         throw setupErr;
@@ -950,7 +968,7 @@ export function registerCompoundBridgeTools(
         const effectiveOneShotSessionId = isFallback ? explicitSessionId : resumeSessionId;
         const cliArgs = buildOneShotArgs(effectiveOneShotSessionId);
         try {
-          const execRes = await runCommand({
+          const execRes = await runTaskCommand(bridgeDb, taskRecord.id, supervised ? attemptId : null, {
             command: binary,
             args: cliArgs,
             cwd,
@@ -1033,7 +1051,7 @@ export function registerCompoundBridgeTools(
               prefixContract,
               appServerConfig: isolation.codexAppServerConfig,
               timeoutMs,
-              preferOneShot: action === "review",
+              preferOneShot: supervised || action === "review",
             },
             runOneShot
           );
@@ -1100,7 +1118,7 @@ export function registerCompoundBridgeTools(
             lastResponse: outcome.response || "",
           });
 
-          const finalTask = args.completeTaskOnExit
+          const finalTask = supervised ? bridgeDb.getTaskById(taskRecord.id) : args.completeTaskOnExit
             ? bridgeDb.completeTask({
                 taskId: taskRecord.id,
                 status: "completed",
@@ -1207,6 +1225,7 @@ export function registerCompoundBridgeTools(
         }
         return launchDetachedCliExecution({
           dbPath: bridgeDb.dbPath,
+          supervisedWrites: supervised,
           agent: selectedTarget,
           callerAgent,
           taskId: taskRecord.id,
@@ -1286,8 +1305,19 @@ export function registerCompoundBridgeTools(
           if (!task) throw new Error(`Task not found: ${args.taskId}`);
           const overview = bridgeDb.getTaskOverview(args.taskId, actor, { detail: Boolean(args.detail) });
           const progress = taskProgress(bridgeDb.engine, task, overview.workRun);
+          if (task.metadata?.writeExecution?.state === "idle" &&
+              overview.workRun?.steps.some(step => step.taskId === task.id && step.status === "ready")) {
+            try {
+              bridgeDb.engine.assertWriterAvailable(task);
+            } catch (error) {
+              if (error.code !== REASONS.WRITE_ROOT_CONFLICT) throw error;
+              progress.blockedBy = { errorCode: error.code, ...error.values };
+              progress.nextAction = { action: "wait_for_writer", taskId: error.values.conflictingTaskId };
+            }
+          }
           return { ok: true, ...(args.detail && overview), taskId: task.id, title: task.title,
             attentionStage: overview.attentionStage, ...progress,
+            ...(task.metadata?.writeExecution && { writeExecution: task.metadata.writeExecution }),
             ...(task.result && { resultPreview: String(task.result).slice(0, 240) }),
             latestValidation: overview.latestValidation,
             patchSummary: args.detail ? overview.patchSummary : { totalCount: overview.patchSummary.totalCount,

@@ -92,11 +92,11 @@ function taskSession(task) {
 function workScope(task, item, stepId) {
   const authorized = roots(task);
   const declared = item.writeRoots === undefined ? authorized : roots(task, item.writeRoots);
-  if (declared.some(root => !authorized.some(allowed => within(allowed, root))) ||
-      authorized.some(scope => !declared.some(root => within(root, scope)))) {
+  if (task.metadata?.deliveryMode === "read_only" && !authorized.length) return [];
+  if ((!authorized.length && declared.length) || authorized.some(scope => !declared.some(root => within(root, scope)))) {
     throw new Error(`Step ${stepId} writeRoots must cover the write scope already authorized for its task`);
   }
-  return declared;
+  return authorized;
 }
 
 function roots(task, values = task.permissions?.writeRoots ?? []) {
@@ -255,9 +255,10 @@ function validateTrackExclusivity(engine, task, steps, ancestors, boundTaskIds) 
       }
     }
   }
-  const otherTasks = engine.repos.listTasks({ limit: Number.MAX_SAFE_INTEGER })
+  const otherTasks = engine.repos.listTasks({ writersOnly: true, limit: Number.MAX_SAFE_INTEGER })
     .filter(other => other.id !== task.id && !boundTaskIds.has(other.id) && other.metadata?.workRunBinding?.taskId !== task.id);
   for (const step of steps) {
+    if (engine.repos.getTask(step.taskId)?.metadata?.writeExecution) continue;
     validateWriteRootExclusivity({
       taskId: step.taskId, permissions: { writeRoots: step.writeRoots }, existingTasks: otherTasks, strict: true,
     });
@@ -1011,6 +1012,12 @@ function applyWorkRunReceipt(engine, args, isolated = false) {
       if (step.version !== args.stepVersion) {
         return { ...resultOf(run), staleForTransition: true, stepId: step.stepId, stepVersion: step.version };
       }
+      const worker = engine.repos.getTask(step.taskId);
+      const writer = worker?.metadata?.writeExecution;
+      if (writer && args.outcome === "delivered" &&
+          (!writer.launched || writer.stepId !== step.stepId || writer.stepVersion !== step.version || writer.state === "idle")) {
+        throw new Error("Delivery requires an admitted execution of the current step version");
+      }
       if (args.outcome === "revise") {
         if (!step.receipt) throw new Error("Revisions require a delivered step");
         invalidate(run, step, { revision: {
@@ -1052,6 +1059,9 @@ function applyWorkRunReceipt(engine, args, isolated = false) {
     const saved = saveRun(engine, task, run);
     emitReady(engine, saved, run, previous.steps);
     emitAcceptanceReady(engine, saved, run, previous);
+    for (const memberTaskId of new Set(run.steps.map(step => step.taskId).filter(Boolean))) {
+      engine.releaseExitedWriter(memberTaskId, run);
+    }
     if (run.acceptance) {
       stopReadyNotices(engine, saved, run);
       closeTasks(engine, saved, run);

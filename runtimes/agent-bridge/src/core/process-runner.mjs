@@ -90,6 +90,7 @@ export async function runCommand({
   args = [],
   cwd = process.cwd(),
   stdinText = undefined,
+  superviseGroup = false,
   timeoutMs = 300_000,
   env = {},
 }) {
@@ -109,6 +110,7 @@ export async function runCommand({
       cwd: cwd || process.cwd(),
       env: buildEnrichedEnv(env),
       stdio: ["pipe", "pipe", "pipe"],
+      detached: superviseGroup,
     });
 
     child.stdin.on("error", (err) => {
@@ -142,6 +144,7 @@ export async function runCommand({
       resolve({
         ok: false,
         exitCode: -1,
+        ...(superviseGroup && { groupExited: !child.pid }),
         timedOut: false,
         durationMs: Date.now() - startTime,
         stdout: stdout.trim(),
@@ -154,7 +157,12 @@ export async function runCommand({
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      let groupExited = false;
+      if (superviseGroup && child.pid) {
+        try { process.kill(-child.pid, 0); } catch (error) { groupExited = error.code === "ESRCH"; }
+      }
       resolve({
+        ...(superviseGroup && { groupExited }),
         ok: code === 0 && !timedOut && !stdinError,
         stdinError,
         ...(stdinError ? { error: `Input delivery failed: ${stdinError.message}` } : {}),
@@ -194,4 +202,14 @@ export function parseJsonLines(stdout) {
     rawLines.push(trimmed);
   }
   return { events, rawLines };
+}
+
+
+// Both the foreground and detached CLI paths use the same launch/exit witness.
+export async function runTaskCommand(db, taskId, writerAttemptId, options) {
+  if (!writerAttemptId) return runCommand(options);
+  db.engine.startWriterProcess(taskId, writerAttemptId);
+  const result = await runCommand({ ...options, superviseGroup: true });
+  if (result.groupExited) db.engine.finishWriterAttempt(taskId, writerAttemptId);
+  return result;
 }

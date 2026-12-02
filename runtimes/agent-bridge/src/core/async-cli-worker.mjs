@@ -6,7 +6,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { BridgeDatabase } from "./bridge-db.mjs";
-import { parseJsonLines, runCommand } from "./process-runner.mjs";
+import { parseJsonLines, runTaskCommand } from "./process-runner.mjs";
 import {
   classifyExecutionError,
   computeCacheUsage,
@@ -224,7 +224,7 @@ async function runDetachedSpec(specPath) {
     spec = JSON.parse(fs.readFileSync(specPath, "utf8"));
     bridgeDb = new BridgeDatabase(spec.dbPath);
 
-    const execResult = await runCommand({
+    const execResult = await runTaskCommand(bridgeDb, spec.taskId, spec.supervisedWrites ? spec.attemptId : null, {
       command: spec.command,
       args: spec.cliArgs,
       cwd: spec.cwd,
@@ -372,7 +372,7 @@ async function runDetachedSpec(specPath) {
           enabled: true,
         });
       }
-      if (spec.completeTaskOnExit) {
+      if (spec.completeTaskOnExit && !spec.supervisedWrites) {
         bridgeDb.completeTask({
           taskId: spec.taskId,
           status: "completed",
@@ -380,7 +380,7 @@ async function runDetachedSpec(specPath) {
           sessionId,
           model: actualModel,
         });
-      } else {
+      } else if (!spec.supervisedWrites) {
         const current = bridgeDb.getTaskById(spec.taskId);
         bridgeDb.updateTaskPhase({
           taskId: spec.taskId,
